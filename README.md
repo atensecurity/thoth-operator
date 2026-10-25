@@ -5,22 +5,12 @@ Kubernetes operator for managing Aten Security Thoth control-plane configuration
 ## Documentation
 
 - Aten Security docs: https://docs.atensecurity.com/docs/kubernetes-operator/
-- Public runbook: https://github.com/atensecurity/thoth-runbooks/blob/main/onboarding/kubernetes-operator.md
+- Quickstart: https://docs.atensecurity.com/docs/kubernetes-operator/quickstart
+- CRD reference: https://docs.atensecurity.com/docs/kubernetes-operator/crd-reference
 
-This operator reconciles a `ThothTenant` custom resource and applies desired state to the Thoth headless governance control plane:
-
-- Tenant settings (`/{tenant}/thoth/settings`)
-- Optional webhook test (`/{tenant}/thoth/settings/webhook/test`)
-- Optional MCP inventory report snapshot (`/{tenant}/thoth/mcp/inventory/report`)
-- Optional MCP catalog verification check (`/{tenant}/thoth/mcp/catalog/verify`)
-- MDM provider upsert (`/{tenant}/thoth/mdm/providers`)
-- Optional MDM sync run + polling (`/{tenant}/thoth/mdm/providers/{provider}/sync`)
-- Policy bundle provisioning (`/{tenant}/thoth/policy-bundles`)
-- Bulk compliance pack assignments (`/{tenant}/thoth/packs/apply`)
-- Optional policy sync trigger (`/{tenant}/thoth/policies/sync`)
-- Optional governance evidence backfill (`/{tenant}/governance/evidence/thoth/backfill`)
-- Optional decision-field backfill (`/{tenant}/thoth/governance/backfill-decision-fields`)
-- Optional redacted decision metadata export (`/{tenant}/thoth/governance/decision-metadata/export`)
+The operator reconciles a `ThothTenant` custom resource to your Thoth workspace: settings, policy
+bundles and compliance pack assignments, with optional checks and exports. The CRD reference lists
+every field.
 
 ## Recommended Pattern
 
