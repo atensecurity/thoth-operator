@@ -55,10 +55,14 @@ status.appliedMcpVendors. It never deletes settings, policy bundles, pack assign
 configuration. It needs the credential Secret to exist at that moment, so deletionPolicy: Delete can
 leave vendors behind in the workspace if the Secret or the operator's own access is gone first (for
 example when you delete the whole namespace or uninstall the chart first). In that case the resource
-stays Terminating for 10 minutes from its deletion timestamp (condition DeletionBlocked, when the
-operator can still write it), then the operator releases it, leaves the vendors in the workspace like
-Retain, and logs that it gave up. A workspace that is reachable but refuses a vendor delete is not
-given up on: the finalizer stays and the delete is retried. To release a stuck resource yourself:
+stays Terminating. After 10 minutes from its deletion timestamp the operator gives up on the vendors and
+tries to release the resource, leaving the vendors in the workspace, as Retain would. With the default
+chart (access limited to the served namespaces) that release cannot complete: the operator's Role is
+deleted with the namespace, so it can no longer patch the resource it is deleting. The resource stays
+Terminating, the namespace waits for it, and the operator logs that once and tries again every few
+minutes. Remove the finalizer yourself (below); the vendors stay in the workspace. A workspace that is
+reachable but refuses a vendor delete is not given up on: the finalizer stays and the delete is retried.
+To release a stuck resource yourself:
   kubectl patch thothtenant <name> -n <namespace> --type=merge -p '{"metadata":{"finalizers":null}}'
 
 BEFORE YOU UNINSTALL OR DELETE A NAMESPACE: delete your ThothTenant resources first.
