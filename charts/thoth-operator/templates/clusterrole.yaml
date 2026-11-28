@@ -1,19 +1,40 @@
-{{- if .Values.rbac.create }}
+{{- if and .Values.rbac.create .Values.rbac.clusterWide }}
+{{- /* Opt-in: serves every namespace. Secrets are readable cluster-wide; prefer watchNamespaces. */}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ include "thoth-operator.fullname" . }}
+  name: {{ include "thoth-operator.clusterScopedName" . }}
+  labels:
+    {{- include "thoth-operator.labels" . | nindent 4 }}
 rules:
   - apiGroups: ["platform.atensecurity.com"]
     resources: ["thothtenants"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+    verbs: ["get", "list", "watch", "patch"]
   - apiGroups: ["platform.atensecurity.com"]
     resources: ["thothtenants/status"]
-    verbs: ["get", "update", "patch"]
+    verbs: ["get", "patch"]
   - apiGroups: ["platform.atensecurity.com"]
     resources: ["thothtenants/finalizers"]
     verbs: ["update"]
   - apiGroups: [""]
-    resources: ["secrets", "events"]
-    verbs: ["get", "list", "watch", "create", "patch", "update"]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "thoth-operator.clusterScopedName" . }}
+  labels:
+    {{- include "thoth-operator.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "thoth-operator.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "thoth-operator.clusterScopedName" . }}
 {{- end }}

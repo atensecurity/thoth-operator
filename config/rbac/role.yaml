@@ -1,3 +1,7 @@
+# Raw manifests for installs without Helm. They serve the thoth-system namespace only and
+# match the chart's defaults (charts/thoth-operator/templates/role*.yaml). To serve another
+# namespace, add a Role and RoleBinding like the first pair there; to serve every namespace,
+# use the chart's rbac.clusterWide option instead (it also reads Secrets cluster-wide).
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -5,31 +9,63 @@ metadata:
   namespace: thoth-system
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
+kind: Role
 metadata:
   name: thoth-operator
+  namespace: thoth-system
 rules:
   - apiGroups: ["platform.atensecurity.com"]
     resources: ["thothtenants"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+    verbs: ["get", "list", "watch", "patch"]
   - apiGroups: ["platform.atensecurity.com"]
     resources: ["thothtenants/status"]
-    verbs: ["get", "update", "patch"]
+    verbs: ["get", "patch"]
   - apiGroups: ["platform.atensecurity.com"]
     resources: ["thothtenants/finalizers"]
     verbs: ["update"]
   - apiGroups: [""]
-    resources: ["secrets", "events"]
-    verbs: ["get", "list", "watch", "create", "patch", "update"]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
+kind: RoleBinding
 metadata:
   name: thoth-operator
+  namespace: thoth-system
 roleRef:
   apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
+  kind: Role
   name: thoth-operator
+subjects:
+  - kind: ServiceAccount
+    name: thoth-operator
+    namespace: thoth-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: thoth-operator-leader-election
+  namespace: thoth-system
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: thoth-operator-leader-election
+  namespace: thoth-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: thoth-operator-leader-election
 subjects:
   - kind: ServiceAccount
     name: thoth-operator

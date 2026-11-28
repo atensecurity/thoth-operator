@@ -1,0 +1,23 @@
+thoth-operator {{ .Chart.AppVersion }} is installed in namespace {{ .Release.Namespace }}.
+
+It serves ThothTenant resources in:
+{{- if .Values.rbac.clusterWide }}
+  EVERY namespace (rbac.clusterWide=true). It can read Secrets cluster-wide. Prefer watchNamespaces.
+{{- else }}
+  {{ include "thoth-operator.servedNamespaces" . | replace "," ", " }}
+{{- end }}
+
+Check it is ready and holds its leader lease:
+  kubectl -n {{ .Release.Namespace }} rollout status deploy/{{ include "thoth-operator.fullname" . }}
+  kubectl -n {{ .Release.Namespace }} get lease thoth-operator.platform.atensecurity.com
+
+The operator reads the token Secret named by each ThothTenant's spec.authSecretRef, in that
+ThothTenant's own namespace. It never writes Secrets.
+
+BEFORE YOU UNINSTALL: delete your ThothTenant resources first.
+  kubectl get thothtenants -A
+  kubectl delete thothtenants -A --all
+Each ThothTenant carries a finalizer that only this operator removes. If you uninstall first, a
+later delete of a ThothTenant waits forever. Deleting a ThothTenant changes nothing in the Thoth
+workspace. Helm never removes the CRD; to remove it after the resources are gone:
+  kubectl delete crd thothtenants.platform.atensecurity.com

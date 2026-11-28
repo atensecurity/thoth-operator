@@ -1,13 +1,23 @@
+# One replica is enough: leader election lets a second replica stand by.
 replicaCount: 1
+leaderElection: true
 
 image:
   repository: ghcr.io/atensecurity/thoth-operator
   tag: "0.1.0@sha256:0ae098b9eb77fd0a55a8876537850e18c1e0309eefd1f6a8cd531b2b99a9712e"
   pullPolicy: IfNotPresent
 
+# Private registries: names of existing image pull Secrets in the release namespace.
+imagePullSecrets: []
+
 nameOverride: ""
 fullnameOverride: ""
 
+# Namespaces whose ThothTenant resources (and the Secrets they name) this operator serves.
+# Empty means the release namespace only. The operator reads Secrets only in the namespace
+# of each ThothTenant. Use rbac.clusterWide for every namespace (broad; see below).
+watchNamespaces: []
+# Legacy single-namespace form; watchNamespaces wins when both are set.
 watchNamespace: ""
 
 podSecurityContext:
@@ -30,13 +40,74 @@ resources:
     cpu: 500m
     memory: 512Mi
 
+# The readiness probe is a ping today; the operator's code side is making it report leader-election
+# and cache-sync state. These delays keep a slow start from being restarted.
+probes:
+  liveness:
+    initialDelaySeconds: 10
+    periodSeconds: 20
+  readiness:
+    initialDelaySeconds: 5
+    periodSeconds: 10
+
 nodeSelector: {}
 tolerations: []
 affinity: {}
+topologySpreadConstraints: []
+priorityClassName: ""
+terminationGracePeriodSeconds: 30
 
+# Cloud workload identity. The operator does not need a cloud identity to reach Thoth (it uses
+# the token Secret). These are for the customer's own cloud calls around it, for example a
+# secrets controller or a private registry.
+#   EKS (IRSA):          serviceAccount.annotations: { eks.amazonaws.com/role-arn: "arn:aws:iam::<acct>:role/<role>" }
+#   AKS (Workload ID):   serviceAccount.annotations: { azure.workload.identity/client-id: "<client id>" }
+#                        podLabels:                  { azure.workload.identity/use: "true" }
+#   GKE (Workload ID):   serviceAccount.annotations: { iam.gke.io/gcp-service-account: "<sa>@<project>.iam.gserviceaccount.com" }
 serviceAccount:
   create: true
   name: ""
+  annotations: {}
+  automountServiceAccountToken: true
+
+podLabels: {}
+podAnnotations: {}
 
 rbac:
   create: true
+  # Opt-in: serve every namespace with a ClusterRole. This also lets the operator read Secrets
+  # in every namespace. Prefer watchNamespaces.
+  clusterWide: false
+  secrets:
+    # Optional: restrict Secret access to these names (get only). The operator then loses
+    # reconcile-on-rotation, because watching Secrets needs list and watch on the namespace.
+    pinnedNames: []
+
+# Default deny, with DNS and HTTPS to the API server and the Thoth endpoint allowed. Tighten
+# egress to your Thoth endpoint's address range and your API server before production.
+networkPolicy:
+  enabled: false
+  ingress: []
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 6443
+
+# With one replica, an enabled budget blocks node drains; use it with replicaCount 2.
+podDisruptionBudget:
+  enabled: false
+  minAvailable: 1
+  maxUnavailable: null
+
+# Needs the Prometheus Operator CRDs.
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  labels: {}

@@ -36,7 +36,9 @@ spec:
               drop: ["ALL"]
           env:
             - name: WATCH_NAMESPACE
-              value: ""
+              # Matches config/rbac/role.yaml, which serves thoth-system only. Comma-separate
+              # more namespaces here and add a Role and RoleBinding for each.
+              value: "thoth-system"
           resources:
             requests:
               cpu: 100m
