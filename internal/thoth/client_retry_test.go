@@ -46,9 +46,6 @@ func (s *scripted) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	n := len(s.hits)
 	s.mu.Unlock()
 	code, body := s.status(n)
-	if code == http.StatusTooManyRequests {
-		w.Header().Set("Retry-After", "120")
-	}
 	w.WriteHeader(code)
 	_, _ = io.WriteString(w, body)
 }
@@ -142,30 +139,6 @@ func TestPUTSettingsRetriedWithSameBody(t *testing.T) {
 	}
 }
 
-// Characterization: 429 is retried, but Retry-After is ignored. The server
-// asks for 120s; the client retries after its own 300ms backoff.
-func TestRetryOn429IgnoresRetryAfter(t *testing.T) {
-	s, srv := serve(t, func(n int) (int, string) {
-		if n == 1 {
-			return http.StatusTooManyRequests, `{"error":"rate_limited"}`
-		}
-		return http.StatusOK, `{}`
-	})
-	start := time.Now()
-	if _, err := newRetryClient(t, srv.URL, "tok").GetTenantSettings(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if s.count() != 2 {
-		t.Fatalf("hits = %d", s.count())
-	}
-	if s.hits[0].header.Get("Retry-After") != "" {
-		t.Fatal("unexpected request header")
-	}
-	if el := time.Since(start); el > 3*time.Second {
-		t.Fatalf("client waited %v; it should not honour Retry-After today", el)
-	}
-}
-
 func TestClientErrorsAreNotRetried(t *testing.T) {
 	for _, code := range []int{400, 401, 403, 404, 422} {
 		s, srv := serve(t, func(int) (int, string) { return code, `{"error":"nope"}` })
@@ -202,28 +175,6 @@ func TestGETRetriedOnTimeout(t *testing.T) {
 	}
 	if got["ok"] != true || calls.Load() != 2 {
 		t.Fatalf("got=%v calls=%d", got, calls.Load())
-	}
-}
-
-// Characterization (surprising): a dropped connection (EOF, reset, refused) is
-// NOT retried even for a GET. *url.Error satisfies net.Error, so
-// isRetryableNetError returns at its first branch with Timeout()||Temporary(),
-// which is false for these, and its url.Error fallback is never reached.
-func TestGETNotRetriedOnDroppedConnection(t *testing.T) {
-	var calls atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		conn, _, err := w.(http.Hijacker).Hijack()
-		if err == nil {
-			_ = conn.Close()
-		}
-	}))
-	defer srv.Close()
-	if _, err := newRetryClient(t, srv.URL, "tok").GetTenantSettings(context.Background()); err == nil {
-		t.Fatal("expected error")
-	}
-	if calls.Load() != 1 {
-		t.Fatalf("calls = %d; a dropped connection is retried now, update this test and drop the comment", calls.Load())
 	}
 }
 

@@ -3,6 +3,7 @@ package controllers
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -32,7 +33,10 @@ const (
 	phaseReady     = "Ready"
 	phaseError     = "Error"
 
+	defaultCABundleKey = "ca.crt"
+
 	indexAuthSecretName          = "spec.authSecretRef.name"
+	indexCABundleSecretName      = "spec.caBundleSecretRef.name"
 	indexMDMSecretName           = "spec.mdmProvider.apiTokenSecretRef.name"
 	indexWebhookSecretName       = "spec.webhookSettings.secretRef.name"
 	indexDecisionExportSecretRef = "spec.decisionMetadataExport.authTokenSecretRef.name"
@@ -70,6 +74,13 @@ func (r *ThothTenantReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 
+	caBundle, err := r.caBundlePEM(ctx, &tenant)
+	if err != nil {
+		logger.Error(err, "failed to resolve CA bundle")
+		r.setNotReadyStatus(ctx, &tenant, "CABundleError", err.Error())
+		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+	}
+
 	operatorVersion := strings.TrimSpace(os.Getenv("OPERATOR_VERSION"))
 	if operatorVersion == "" {
 		operatorVersion = "dev"
@@ -80,6 +91,7 @@ func (r *ThothTenantReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		APIBaseURL:         tenant.Spec.APIBaseURL,
 		AuthToken:          authToken,
 		AuthMode:           tenant.Spec.AuthMode,
+		CABundlePEM:        caBundle,
 		UserAgent:          fmt.Sprintf("thoth-operator/%s", operatorVersion),
 		ProvisionedVia:     "kubernetes_operator",
 		Provisioner:        "thoth-operator",
@@ -587,6 +599,27 @@ func (r *ThothTenantReconciler) secretValue(ctx context.Context, namespace strin
 		return "", fmt.Errorf("secret %s/%s key %q is missing or empty", namespace, name, key)
 	}
 	return strings.TrimSpace(string(value)), nil
+}
+
+// caBundlePEM reads the optional CA bundle through the same helper as the auth
+// token and checks that it holds at least one certificate.
+func (r *ThothTenantReconciler) caBundlePEM(ctx context.Context, tenant *platformv1alpha1.ThothTenant) ([]byte, error) {
+	ref := tenant.Spec.CABundleSecretRef
+	if ref == nil {
+		return nil, nil
+	}
+	key := strings.TrimSpace(ref.Key)
+	if key == "" {
+		key = defaultCABundleKey
+	}
+	value, err := r.secretValue(ctx, tenant.Namespace, platformv1alpha1.SecretKeyReference{Name: ref.Name, Key: key})
+	if err != nil {
+		return nil, fmt.Errorf("caBundleSecretRef: %w", err)
+	}
+	if !x509.NewCertPool().AppendCertsFromPEM([]byte(value)) {
+		return nil, fmt.Errorf("caBundleSecretRef: secret %s/%s key %q holds no valid PEM certificate", tenant.Namespace, ref.Name, key)
+	}
+	return []byte(value), nil
 }
 
 func (r *ThothTenantReconciler) mdmPayload(ctx context.Context, tenant *platformv1alpha1.ThothTenant) (map[string]any, error) {
@@ -1292,6 +1325,25 @@ func (r *ThothTenantReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := mgr.GetFieldIndexer().IndexField(
 		context.Background(),
 		&platformv1alpha1.ThothTenant{},
+		indexCABundleSecretName,
+		func(obj client.Object) []string {
+			tenant, ok := obj.(*platformv1alpha1.ThothTenant)
+			if !ok || tenant.Spec.CABundleSecretRef == nil {
+				return nil
+			}
+			name := strings.TrimSpace(tenant.Spec.CABundleSecretRef.Name)
+			if name == "" {
+				return nil
+			}
+			return []string{name}
+		},
+	); err != nil {
+		return err
+	}
+
+	if err := mgr.GetFieldIndexer().IndexField(
+		context.Background(),
+		&platformv1alpha1.ThothTenant{},
 		indexMDMSecretName,
 		func(obj client.Object) []string {
 			tenant, ok := obj.(*platformv1alpha1.ThothTenant)
@@ -1365,6 +1417,7 @@ func (r *ThothTenantReconciler) mapSecretToThothTenants(ctx context.Context, obj
 
 	for _, field := range []string{
 		indexAuthSecretName,
+		indexCABundleSecretName,
 		indexMDMSecretName,
 		indexWebhookSecretName,
 		indexDecisionExportSecretRef,
@@ -1393,6 +1446,9 @@ func secretRefsTenant(tenant *platformv1alpha1.ThothTenant, secretName string) b
 		return false
 	}
 	if strings.TrimSpace(tenant.Spec.AuthSecretRef.Name) == secretName {
+		return true
+	}
+	if tenant.Spec.CABundleSecretRef != nil && strings.TrimSpace(tenant.Spec.CABundleSecretRef.Name) == secretName {
 		return true
 	}
 	if tenant.Spec.MDMProvider != nil && tenant.Spec.MDMProvider.APITokenSecretRef != nil {

@@ -15,6 +15,14 @@ type SecretKeyReference struct {
 	Key  string `json:"key"`
 }
 
+// CABundleSecretReference names a Secret key holding a PEM bundle. Key
+// defaults to ca.crt.
+type CABundleSecretReference struct {
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+	Key  string `json:"key,omitempty"`
+}
+
 type MDMProviderSpec struct {
 	Provider          string              `json:"provider"`
 	EndpointURL       string              `json:"endpointUrl,omitempty"`
@@ -132,11 +140,14 @@ type DecisionMetadataExportSpec struct {
 }
 
 type ThothTenantSpec struct {
-	TenantID                        string                               `json:"tenantId"`
-	ApexDomain                      string                               `json:"apexDomain,omitempty"`
-	APIBaseURL                      string                               `json:"apiBaseURL,omitempty"`
-	AuthMode                        string                               `json:"authMode,omitempty"`
-	AuthSecretRef                   SecretKeyReference                   `json:"authSecretRef"`
+	TenantID      string             `json:"tenantId"`
+	ApexDomain    string             `json:"apexDomain,omitempty"`
+	APIBaseURL    string             `json:"apiBaseURL,omitempty"`
+	AuthMode      string             `json:"authMode,omitempty"`
+	AuthSecretRef SecretKeyReference `json:"authSecretRef"`
+	// CABundleSecretRef points at a PEM CA bundle in a Secret in the same
+	// namespace. It is added to the system roots for calls to the workspace API.
+	CABundleSecretRef               *CABundleSecretReference             `json:"caBundleSecretRef,omitempty"`
 	Settings                        map[string]apiextensionsv1.JSON      `json:"settings,omitempty"`
 	MDMProvider                     *MDMProviderSpec                     `json:"mdmProvider,omitempty"`
 	MDMSync                         *MDMSyncSpec                         `json:"mdmSync,omitempty"`

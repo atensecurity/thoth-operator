@@ -3,6 +3,8 @@ package thoth
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +15,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -21,7 +24,55 @@ const (
 	defaultRetryMax     = 4
 	defaultRetryBase    = 300 * time.Millisecond
 	defaultRetryMaxWait = 5 * time.Second
+
+	// maxRetryAfter caps how long a server's Retry-After can make us wait.
+	maxRetryAfter = 30 * time.Second
+	// maxResponseBytes caps how much of a response body the client reads. It is
+	// sized above the largest export batch (5000 decision rows).
+	maxResponseBytes = 16 << 20
 )
+
+// retryPolicy holds the retry timing; tests shrink it.
+type retryPolicy struct {
+	base          time.Duration
+	maxWait       time.Duration
+	maxRetryAfter time.Duration
+}
+
+func defaultRetryPolicy() retryPolicy {
+	return retryPolicy{base: defaultRetryBase, maxWait: defaultRetryMaxWait, maxRetryAfter: maxRetryAfter}
+}
+
+// delay returns how long to wait before retry number attempt (1-based). A
+// valid Retry-After header (seconds or HTTP-date) wins, capped at
+// maxRetryAfter; otherwise exponential backoff applies.
+func (p retryPolicy) delay(attempt int, h http.Header) time.Duration {
+	if h != nil {
+		if raw := strings.TrimSpace(h.Get("Retry-After")); raw != "" {
+			var d time.Duration
+			ok := false
+			if secs, err := strconv.Atoi(raw); err == nil && secs >= 0 {
+				d, ok = time.Duration(secs)*time.Second, true
+			} else if when, err := http.ParseTime(raw); err == nil {
+				d, ok = time.Until(when), true
+				if d < 0 {
+					d = 0
+				}
+			}
+			if ok {
+				if d > p.maxRetryAfter {
+					d = p.maxRetryAfter
+				}
+				return d
+			}
+		}
+	}
+	d := time.Duration(float64(p.base) * math.Pow(2, float64(attempt-1)))
+	if d > p.maxWait {
+		d = p.maxWait
+	}
+	return d
+}
 
 type ClientOptions struct {
 	TenantID           string
@@ -34,6 +85,9 @@ type ClientOptions struct {
 	Provisioner        string
 	ProvisionerVersion string
 	Timeout            time.Duration
+	// CABundlePEM, when set, is appended to the system roots for calls to
+	// the workspace API.
+	CABundlePEM []byte
 }
 
 type Client struct {
@@ -46,6 +100,7 @@ type Client struct {
 	provisioner    string
 	provisionerVer string
 	httpClient     *http.Client
+	retry          retryPolicy
 }
 
 type APIError struct {
@@ -121,9 +176,32 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		baseURL = defaultAPIBaseURL(tenantID, strings.TrimSpace(opts.ApexDomain))
 	}
 	baseURL = strings.TrimRight(baseURL, "/")
-	if _, err := url.Parse(baseURL); err != nil {
+	parsedBase, err := url.Parse(baseURL)
+	if err != nil {
 		return nil, fmt.Errorf("invalid base URL: %w", err)
 	}
+	if parsedBase.User != nil {
+		// Go turns URL userinfo into a Basic Authorization header, which would
+		// replace the workspace credential the client sends.
+		return nil, errors.New("base URL must not contain credentials (user:password@host)")
+	}
+	if parsedBase.Scheme == "http" && !isLoopbackHost(parsedBase.Hostname()) {
+		return nil, fmt.Errorf("base URL %q must use https (plain http is only allowed for localhost, 127.0.0.1 or ::1)", baseURL)
+	}
+
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	if len(opts.CABundlePEM) > 0 {
+		pool, poolErr := x509.SystemCertPool()
+		if poolErr != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM(opts.CABundlePEM) {
+			return nil, errors.New("CA bundle contains no valid PEM certificates")
+		}
+		tlsCfg.RootCAs = pool
+	}
+	transport.TLSClientConfig = tlsCfg
 
 	timeout := opts.Timeout
 	if timeout <= 0 {
@@ -139,8 +217,23 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		provisionedVia: strings.TrimSpace(strings.ToLower(opts.ProvisionedVia)),
 		provisioner:    strings.TrimSpace(opts.Provisioner),
 		provisionerVer: strings.TrimSpace(opts.ProvisionerVersion),
-		httpClient:     &http.Client{Timeout: timeout},
+		httpClient: &http.Client{
+			Timeout:   timeout,
+			Transport: transport,
+			// The workspace API does not redirect. Following one would send the
+			// API key header to whatever host answers, so stop and report it.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		retry: defaultRetryPolicy(),
 	}, nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func (c *Client) EndpointURL() string {
@@ -383,7 +476,7 @@ func (c *Client) doJSON(
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
 			if retryable && attempt < defaultRetryMax && isRetryableNetError(err) {
-				if waitErr := waitBackoff(ctx, attempt); waitErr != nil {
+				if waitErr := c.wait(ctx, c.retry.delay(attempt, nil)); waitErr != nil {
 					return nil, waitErr
 				}
 				continue
@@ -391,10 +484,13 @@ func (c *Client) doJSON(
 			return nil, fmt.Errorf("request failed: %w", err)
 		}
 
-		respBody, readErr := io.ReadAll(resp.Body)
+		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 		_ = resp.Body.Close()
 		if readErr != nil {
 			return nil, fmt.Errorf("read response: %w", readErr)
+		}
+		if len(respBody) > maxResponseBytes {
+			return nil, fmt.Errorf("response too large: more than %d bytes", maxResponseBytes)
 		}
 
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
@@ -412,7 +508,7 @@ func (c *Client) doJSON(
 
 		apiErr := decodeAPIError(resp.StatusCode, respBody)
 		if retryable && attempt < defaultRetryMax && isRetryableStatus(resp.StatusCode) {
-			if waitErr := waitBackoff(ctx, attempt); waitErr != nil {
+			if waitErr := c.wait(ctx, c.retry.delay(attempt, resp.Header)); waitErr != nil {
 				return nil, waitErr
 			}
 			continue
@@ -510,23 +606,28 @@ func isRetryableStatus(code int) bool {
 }
 
 func isRetryableNetError(err error) bool {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.EPIPE) {
+		return true
+	}
 	var nerr net.Error
-	if errors.As(err, &nerr) {
-		return nerr.Timeout() || nerr.Temporary()
+	if errors.As(err, &nerr) && (nerr.Timeout() || nerr.Temporary()) {
+		return true
 	}
 	var uerr *url.Error
 	if errors.As(err, &uerr) {
-		return true
+		// A TLS certificate failure will not fix itself; any other
+		// transport error from the URL layer is worth another try.
+		var certErr x509.UnknownAuthorityError
+		var hostErr x509.HostnameError
+		var invErr x509.CertificateInvalidError
+		return !errors.As(err, &certErr) && !errors.As(err, &hostErr) && !errors.As(err, &invErr)
 	}
 	return false
 }
 
-func waitBackoff(ctx context.Context, attempt int) error {
-	multiplier := math.Pow(2, float64(attempt-1))
-	delay := time.Duration(float64(defaultRetryBase) * multiplier)
-	if delay > defaultRetryMaxWait {
-		delay = defaultRetryMaxWait
-	}
+func (c *Client) wait(ctx context.Context, delay time.Duration) error {
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {

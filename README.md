@@ -62,6 +62,7 @@ kubectl apply -f examples/thothtenant.yaml
 - `governanceEvidenceBackfill` (optional block to trigger evidence backfill on generation changes)
 - `governanceDecisionFieldBackfill` (optional block to backfill decision evidence fields)
 - `decisionMetadataExport` (optional periodic export; defaults to internal Moses collector)
+- `caBundleSecretRef` (optional `{name, key}`; see Custom CA below)
 
 ## Decision Metadata Export
 
@@ -75,6 +76,29 @@ kubectl apply -f examples/thothtenant.yaml
 - If `decisionMetadataExport.destinationUrl` is set, payload is delivered to that external endpoint instead.
 
 Use `decisionMetadataExport.authTokenSecretRef` when your external collector requires bearer auth.
+
+## Base URL rules
+
+`apiBaseURL` must be an `https://` URL without embedded credentials. Plain `http://` is accepted only for
+`localhost`, `127.0.0.1` and `::1`, which are trusted by name (the client does not resolve them), so use them
+only for local testing.
+
+## Custom CA
+
+If the workspace API is served with a certificate signed by a private CA, set
+`spec.caBundleSecretRef` to a Secret in the same namespace as the `ThothTenant`:
+
+```yaml
+spec:
+  caBundleSecretRef:
+    name: corp-ca
+    key: ca.crt   # optional, defaults to ca.crt
+```
+
+The PEM bundle is added to the system roots for calls to the workspace API; TLS 1.2 is the minimum version.
+A missing Secret or a bundle without a valid PEM certificate makes the tenant NotReady with reason
+`CABundleError`, and no call is made to the API. The operator also refuses a plain `http://` `apiBaseURL`
+unless the host is `localhost`, `127.0.0.1` or `::1`.
 
 ## Security Notes
 

@@ -26,7 +26,7 @@ func main() {
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metric endpoint binds to")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to")
 	flag.BoolVar(&leaderElection, "leader-elect", true, "Enable leader election")
-	flag.StringVar(&watchNamespace, "watch-namespace", os.Getenv("WATCH_NAMESPACE"), "Namespace to watch (empty means all)")
+	flag.StringVar(&watchNamespace, "watch-namespace", os.Getenv("WATCH_NAMESPACE"), "Comma-separated namespaces to watch (empty means all)")
 	opts := zap.Options{Development: false}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -44,26 +44,41 @@ func main() {
 		LeaderElection:         leaderElection,
 		LeaderElectionID:       "thoth-operator.platform.atensecurity.com",
 	}
-	if watchNamespace != "" {
-		managerOptions.Cache = cache.Options{DefaultNamespaces: map[string]cache.Config{watchNamespace: cache.Config{}}}
+	setupLog := ctrl.Log.WithName("setup")
+	namespaces, err := parseWatchNamespaces(watchNamespace)
+	if err != nil {
+		setupLog.Error(err, "invalid watch namespace")
+		os.Exit(1)
+	}
+	if len(namespaces) > 0 {
+		defaults := make(map[string]cache.Config, len(namespaces))
+		for _, ns := range namespaces {
+			defaults[ns] = cache.Config{}
+		}
+		managerOptions.Cache = cache.Options{DefaultNamespaces: defaults}
 	}
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), managerOptions)
 	if err != nil {
+		setupLog.Error(err, "unable to create manager")
 		os.Exit(1)
 	}
 
 	if err := (&controllers.ThothTenantReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme()}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to set up the ThothTenant controller")
 		os.Exit(1)
 	}
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
+		setupLog.Error(err, "unable to add the healthz check")
 		os.Exit(1)
 	}
 	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
+		setupLog.Error(err, "unable to add the readyz check")
 		os.Exit(1)
 	}
 
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
+		setupLog.Error(err, "manager exited with an error")
 		os.Exit(1)
 	}
 }

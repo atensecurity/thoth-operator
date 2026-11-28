@@ -21,6 +21,19 @@ func (in *SecretKeyReference) DeepCopy() *SecretKeyReference {
 	return out
 }
 
+func (in *CABundleSecretReference) DeepCopyInto(out *CABundleSecretReference) {
+	*out = *in
+}
+
+func (in *CABundleSecretReference) DeepCopy() *CABundleSecretReference {
+	if in == nil {
+		return nil
+	}
+	out := new(CABundleSecretReference)
+	in.DeepCopyInto(out)
+	return out
+}
+
 func (in *MDMProviderSpec) DeepCopyInto(out *MDMProviderSpec) {
 	*out = *in
 	if in.Enabled != nil {
@@ -272,6 +285,11 @@ func (in *AppliedPolicyBundleStatus) DeepCopy() *AppliedPolicyBundleStatus {
 func (in *ThothTenantSpec) DeepCopyInto(out *ThothTenantSpec) {
 	*out = *in
 	in.AuthSecretRef.DeepCopyInto(&out.AuthSecretRef)
+	if in.CABundleSecretRef != nil {
+		in, out := &in.CABundleSecretRef, &out.CABundleSecretRef
+		*out = new(CABundleSecretReference)
+		**out = **in
+	}
 	if in.Settings != nil {
 		in, out := &in.Settings, &out.Settings
 		*out = make(map[string]apiextensionsv1.JSON, len(*in))
