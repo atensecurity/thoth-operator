@@ -23,7 +23,7 @@ Rolling back the chart does not roll back the CRD.
 After an upgrade from 0.1.x: a finalizer left by the older operator is removed at the first reconcile
 (the default is now Retain, which adds none). Policy bundles that were already applied are published
 once more at the first edit of the ThothTenant spec after the upgrade, then matched on their content
-and target; unrelated edits publish nothing. Changing spec.tenantId or apiBaseURL publishes to the new
+and target; unrelated edits publish nothing. Changing spec.tenantId, spec.apiBaseURL or spec.apexDomain publishes to the new
 workspace and removes nothing from the old one.
 
 MOVING FROM AN EARLIER OPERATOR (0.1.x): this operator refuses a plain http:// apiBaseURL unless the
@@ -36,9 +36,10 @@ seconds with nothing reconciling.
 
 DECISION METADATA EXPORT: on a workspace other than the shared Aten one, the export is skipped unless
 decisionMetadataExport.destinationUrl is set (the status says so). The destination must be https
-(plain http only for localhost), is trusted through spec.caBundleSecretRef, ignores HTTP(S)_PROXY and
-refuses link-local and metadata addresses. A failing export shows as the ExportDegraded condition,
-not as NotReady. intervalMinutes is raised to 5 if smaller, and a changed destination is first used
+(plain http only for localhost), is trusted through spec.caBundleSecretRef, is reached directly (the
+HTTP_PROXY and HTTPS_PROXY settings are ignored for the export; the workspace API client still uses
+them) and refuses link-local and metadata addresses. A failing export shows as the ExportDegraded condition,
+not as NotReady. intervalMinutes defaults to 30 and is raised to 5 if smaller, and a changed destination is first used
 at the next due time.
 
 ROLLING BACK: do not roll the operator back to an older version while any ThothTenant uses
