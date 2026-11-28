@@ -364,7 +364,11 @@ func (r *ThothTenantReconciler) reconcileTenantSettings(
 		payload["mcp_control"] = mcpControl
 	}
 
-	if len(payload) > 0 {
+	// Write only when the workspace differs from what this resource wants, so
+	// a tenant with nothing to change does not send a write every requeue. A
+	// workspace that drifted still differs, so drift is corrected on the next
+	// reconcile.
+	if len(payload) > 0 && !sameJSON(payload, existing) {
 		if err := thothClient.UpdateTenantSettings(ctx, payload); err != nil {
 			return err
 		}
@@ -1799,4 +1803,12 @@ func secretRefsTenant(tenant *platformv1alpha1.ThothTenant, secretName string) b
 		}
 	}
 	return false
+}
+
+// sameJSON reports whether two settings maps encode to the same JSON. Keys
+// encode in sorted order, so map order does not matter.
+func sameJSON(a, b map[string]any) bool {
+	ja, errA := json.Marshal(a)
+	jb, errB := json.Marshal(b)
+	return errA == nil && errB == nil && string(ja) == string(jb)
 }
