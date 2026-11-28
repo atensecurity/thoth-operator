@@ -386,6 +386,8 @@ spec:
                         type: string
                       generation:
                         type: integer
+                      targetHash:
+                        type: string
                         format: int64
                 pendingPolicyBundles:
                   type: array
@@ -399,6 +401,8 @@ spec:
                         type: string
                       generation:
                         type: integer
+                      targetHash:
+                        type: string
                         format: int64
                       changeId:
                         type: string

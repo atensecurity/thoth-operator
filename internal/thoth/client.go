@@ -3,8 +3,10 @@ package thoth
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -238,6 +240,20 @@ func isLoopbackHost(host string) bool {
 
 func (c *Client) EndpointURL() string {
 	return c.baseURL
+}
+
+// Target fingerprints the workspace this client talks to: its tenant id and
+// normalised API base URL (lower-case host, no trailing slash). Two clients
+// with the same target publish to the same place.
+func (c *Client) Target() string {
+	base := strings.TrimRight(c.baseURL, "/")
+	if u, err := url.Parse(base); err == nil && u.Host != "" {
+		u.Host = strings.ToLower(u.Host)
+		u.Scheme = strings.ToLower(u.Scheme)
+		base = strings.TrimRight(u.String(), "/")
+	}
+	sum := sha256.Sum256([]byte(c.tenantID + "\n" + base))
+	return hex.EncodeToString(sum[:])
 }
 
 func (c *Client) UpdateTenantSettings(ctx context.Context, payload map[string]any) error {

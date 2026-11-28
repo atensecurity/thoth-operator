@@ -423,7 +423,7 @@ func TestPolicyBundleProgressSurvivesPartialFailure(t *testing.T) {
 	}
 }
 
-// A new generation with an edited bundle publishes it again.
+// Edited content (a new hash) publishes exactly one more bundle.
 func TestPolicyBundleChangedContentIsRepublished(t *testing.T) {
 	e := bundleTenantEnv(t, 1)
 	e.api.On("POST", pBundles, govResponse{Status: 201, Body: map[string]any{"id": "b-1", "name": "one", "version": 1}})
@@ -495,5 +495,53 @@ func TestJitterIsInjectableAndBounded(t *testing.T) {
 	r.Jitter = func() float64 { return 5 } // out of range is clamped
 	if got := r.withJitter(time.Minute); got > 72*time.Second {
 		t.Fatalf("unclamped jitter = %v", got)
+	}
+}
+
+// D9: an unrelated edit (a generation bump, bundles unchanged) publishes
+// nothing, and the recorded entries move to the new generation.
+func TestPolicyBundleUnrelatedEditIsNotRepublished(t *testing.T) {
+	e := bundleTenantEnv(t, 2)
+	e.api.OnSequence("POST", pBundles,
+		govResponse{Status: 201, Body: map[string]any{"id": "b-1", "name": "one", "version": 1}},
+		govResponse{Status: 201, Body: map[string]any{"id": "b-2", "name": "two", "version": 1}})
+	e.mustReconcile("main")
+	if n := e.api.Count("POST", pBundles); n != 2 {
+		t.Fatalf("setup POSTs = %d, want 2", n)
+	}
+	e.bumpGeneration("main")
+	e.mustReconcile("main")
+	if n := e.api.Count("POST", pBundles); n != 2 {
+		t.Fatalf("POSTs after unrelated edit = %d, want still 2", n)
+	}
+	got := e.get("main")
+	if len(got.Status.AppliedPolicyBundles) != 2 || got.Status.ObservedGeneration != 2 {
+		t.Fatalf("status = %+v", got.Status)
+	}
+	for _, b := range got.Status.AppliedPolicyBundles {
+		if b.Generation != 2 {
+			t.Fatalf("entry %s generation = %d, want 2", b.Name, b.Generation)
+		}
+	}
+}
+
+// D9: editing one of two bundles publishes only that one.
+func TestPolicyBundleEditOneOfTwoPublishesOne(t *testing.T) {
+	e := bundleTenantEnv(t, 2)
+	e.api.OnSequence("POST", pBundles,
+		govResponse{Status: 201, Body: map[string]any{"id": "b-1", "name": "one", "version": 1}},
+		govResponse{Status: 201, Body: map[string]any{"id": "b-2", "name": "two", "version": 1}})
+	e.mustReconcile("main")
+	cur := e.get("main")
+	cur.Spec.PolicyBundles[1].RawPolicy += "\n# changed"
+	cur.Generation = 2
+	e.update(cur)
+	e.mustReconcile("main")
+	posts := e.api.Find("POST", pBundles)
+	if len(posts) != 3 {
+		t.Fatalf("POSTs = %d, want 3", len(posts))
+	}
+	if !strings.Contains(string(posts[2].Body), `"two"`) || strings.Contains(string(posts[2].Body), `"one"`) {
+		t.Fatalf("wrong bundle republished: %s", posts[2].Body)
 	}
 }

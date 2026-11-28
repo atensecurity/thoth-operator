@@ -564,6 +564,7 @@ func (r *ThothTenantReconciler) applyPolicyBundles(
 		}
 	}
 
+	target := thothClient.Target()
 	applied := make([]platformv1alpha1.AppliedPolicyBundleStatus, 0, len(specs))
 	for i, spec := range specs {
 		payload, err := policyBundlePayload(spec)
@@ -571,13 +572,22 @@ func (r *ThothTenantReconciler) applyPolicyBundles(
 			return nil, fmt.Errorf("policyBundles[%d]: %w", i, err)
 		}
 		hash := policyBundleSpecHash(payload)
-		if prior := findAppliedBundle(tenant.Status.AppliedPolicyBundles, spec.Name, hash, tenant.Generation); prior != nil {
-			applied = append(applied, *prior)
+		if prior := findAppliedBundle(tenant.Status.AppliedPolicyBundles, spec.Name, hash, target); prior != nil {
+			entry := *prior
+			if entry.Generation != tenant.Generation {
+				// An unrelated edit: the bundle is unchanged, so keep the
+				// recorded entry and move it to the current generation.
+				entry.Generation = tenant.Generation
+				if err := r.recordAppliedBundle(ctx, tenant, spec.Name, entry); err != nil {
+					return nil, fmt.Errorf("policyBundles[%d] record progress: %w", i, err)
+				}
+			}
+			applied = append(applied, entry)
 			continue
 		}
 
 		if pend := findPendingBundle(tenant.Status.PendingPolicyBundles, spec.Name); pend != nil {
-			entry, err := r.resolvePendingBundle(ctx, tenant, thothClient, i, spec, payload, hash, *pend)
+			entry, err := r.resolvePendingBundle(ctx, tenant, thothClient, i, spec, payload, hash, target, *pend)
 			if err != nil {
 				return nil, err
 			}
@@ -596,6 +606,7 @@ func (r *ThothTenantReconciler) applyPolicyBundles(
 			next := append(withoutPendingBundle(tenant.Status.PendingPolicyBundles, spec.Name), platformv1alpha1.PendingPolicyBundleStatus{
 				Name:       spec.Name,
 				SpecHash:   hash,
+				TargetHash: target,
 				Generation: tenant.Generation,
 				ChangeID:   held.ChangeID,
 				ExpiresAt:  metav1.NewTime(expires),
@@ -619,6 +630,7 @@ func (r *ThothTenantReconciler) applyPolicyBundles(
 			EnforcementMode: strings.TrimSpace(firstNonEmpty(stringFromAny(row["enforcement_mode"]), stringFromAny(payload["enforcement_mode"]))),
 			AppliedAt:       metav1.Now(),
 			SpecHash:        hash,
+			TargetHash:      target,
 			Generation:      tenant.Generation,
 		}
 		applied = append(applied, entry)
@@ -641,7 +653,7 @@ func (r *ThothTenantReconciler) resolvePendingBundle(
 	index int,
 	spec platformv1alpha1.PolicyBundleSpec,
 	payload map[string]any,
-	hash string,
+	hash, target string,
 	pend platformv1alpha1.PendingPolicyBundleStatus,
 ) (*platformv1alpha1.AppliedPolicyBundleStatus, error) {
 	drop := func() error {
@@ -650,8 +662,9 @@ func (r *ThothTenantReconciler) resolvePendingBundle(
 		}
 		return nil
 	}
-	if pend.SpecHash != hash {
-		// The bundle content changed. The old held change stays live on the
+	if pend.SpecHash != hash || pend.TargetHash != target {
+		// The bundle content changed, or the resource now points at another
+		// workspace (an entry without a target counts as another). The old held change stays live on the
 		// workspace and can still be approved (there is no cancel call); this
 		// bundle is published again as a new change.
 		return nil, drop()
@@ -700,6 +713,7 @@ func (r *ThothTenantReconciler) resolvePendingBundle(
 			EnforcementMode: stringFromAny(payload["enforcement_mode"]),
 			AppliedAt:       metav1.Now(),
 			SpecHash:        hash,
+			TargetHash:      target,
 			Generation:      tenant.Generation,
 		}
 		if err := r.recordAppliedBundle(ctx, tenant, spec.Name, entry); err != nil {
@@ -727,10 +741,13 @@ func (r *ThothTenantReconciler) resolvePendingBundle(
 	return nil, &thoth.PendingApprovalError{ChangeID: pend.ChangeID, Status: change.Status, ExpiresAt: pend.ExpiresAt.Time}
 }
 
-func findAppliedBundle(list []platformv1alpha1.AppliedPolicyBundleStatus, specName, hash string, generation int64) *platformv1alpha1.AppliedPolicyBundleStatus {
+// findAppliedBundle matches on name, content hash and publish target; the
+// generation recorded in an entry plays no part (D9). An entry with no target
+// (recorded by an older operator) never matches, so it is published once more.
+func findAppliedBundle(list []platformv1alpha1.AppliedPolicyBundleStatus, specName, hash, target string) *platformv1alpha1.AppliedPolicyBundleStatus {
 	for i := range list {
 		e := &list[i]
-		if e.SpecHash == hash && e.Generation == generation && (e.Name == specName || specName == "") {
+		if e.SpecHash == hash && e.TargetHash != "" && e.TargetHash == target && (e.Name == specName || specName == "") {
 			return e
 		}
 	}

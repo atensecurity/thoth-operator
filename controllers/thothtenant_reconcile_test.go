@@ -144,7 +144,9 @@ func fullEnv(t *testing.T) (*reconcileEnv, *platformv1alpha1.ThothTenant) {
 		secretObj("mdm", map[string]string{"token": mdmSentinel}))
 	tn.Spec.APIBaseURL = e.api.URL
 	e.update(tn)
-	e.api.On("POST", pBundles, govResponse{Status: 201, Body: map[string]any{"id": "b-1", "name": "one", "version": 1, "status": "active"}})
+	e.api.OnSequence("POST", pBundles,
+		govResponse{Status: 201, Body: map[string]any{"id": "b-1", "name": "one", "version": 1, "status": "active"}},
+		govResponse{Status: 201, Body: map[string]any{"id": "b-2", "name": "two", "version": 1, "status": "active"}})
 	return e, tn
 }
 
@@ -323,7 +325,7 @@ func TestReconcileSameGenerationOnlyResendsDriftCorrections(t *testing.T) {
 	}
 }
 
-// (e) a generation bump re-sends gated calls.
+// (e) a generation bump re-sends gated calls, except unchanged policy bundles.
 func TestReconcileGenerationBumpResendsGatedCalls(t *testing.T) {
 	e, _ := fullEnv(t)
 	e.mustReconcile("main")
@@ -333,7 +335,7 @@ func TestReconcileGenerationBumpResendsGatedCalls(t *testing.T) {
 	for _, g := range gatedCalls {
 		want := 1
 		if g.path == pBundles {
-			want = 2
+			want = 0 // D9: unchanged bundles are matched on content, not generation
 		}
 		if n := e.api.Count(g.m, g.path); n != want {
 			t.Errorf("%s %s count = %d, want %d", g.m, g.path, n, want)

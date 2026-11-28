@@ -64,6 +64,22 @@ kubectl apply -f examples/thothtenant.yaml
 - `decisionMetadataExport` (optional periodic export; defaults to internal Moses collector)
 - `caBundleSecretRef` (optional `{name, key}`; see Custom CA below)
 
+### Policy bundles are matched on content
+
+An applied policy bundle is matched on its name and a hash of its content only, not on the resource's
+generation. Editing something else on the resource (a label, a setting, a pack assignment) does not
+publish an unchanged bundle again; the operator keeps the recorded entry and moves its `generation`
+to the current one. Editing a bundle's content publishes just that bundle. This is a behaviour change:
+earlier versions published every bundle on every generation bump. Pack assignments, backfills, MDM
+sync and policy sync are still sent again on each generation change.
+
+An entry also records the workspace it was published to (`targetHash`, from the tenant id and the
+normalised API base URL). If `spec.tenantId`, `spec.apiBaseURL` or `spec.apexDomain` changes so the
+resource points at another workspace, the bundles are published there, and a held change for the old
+workspace is dropped. Entries recorded by an older operator version have no `targetHash` and do not
+match, so each bundle is published once more after the upgrade (publishing is create-only and safe),
+and matched from then on.
+
 ### Held policy bundle changes
 
 When the workspace holds a policy bundle publish for approval (a `202 pending_approval` answer), the

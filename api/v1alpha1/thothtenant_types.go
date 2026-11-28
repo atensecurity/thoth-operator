@@ -177,15 +177,22 @@ type AppliedPolicyBundleStatus struct {
 	// bundle that is already applied.
 	SpecHash   string `json:"specHash,omitempty"`
 	Generation int64  `json:"generation,omitempty"`
+	// TargetHash fingerprints the workspace the bundle was published to (its
+	// tenant id and API base URL). An entry matches only the same target; an
+	// entry without one (recorded by an older operator) is published again once.
+	TargetHash string `json:"targetHash,omitempty"`
 }
 
 // PendingPolicyBundleStatus records a policy bundle change the workspace is
 // holding for a signed-in org admin to decide. While it is unexpired the
 // operator polls the change instead of publishing the bundle again.
 type PendingPolicyBundleStatus struct {
-	Name       string      `json:"name,omitempty"`
-	SpecHash   string      `json:"specHash,omitempty"`
-	Generation int64       `json:"generation,omitempty"`
+	Name       string `json:"name,omitempty"`
+	SpecHash   string `json:"specHash,omitempty"`
+	Generation int64  `json:"generation,omitempty"`
+	// TargetHash fingerprints the workspace the change was sent to; see
+	// AppliedPolicyBundleStatus.TargetHash.
+	TargetHash string      `json:"targetHash,omitempty"`
 	ChangeID   string      `json:"changeId,omitempty"`
 	ExpiresAt  metav1.Time `json:"expiresAt,omitempty"`
 	// State is "pending", "rejected" or "failed".
