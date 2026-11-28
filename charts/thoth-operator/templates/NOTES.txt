@@ -21,6 +21,20 @@ fields to the ThothTenant resource, so apply the new version's CRD first, then u
   helm upgrade {{ .Release.Name }} <chart reference> --version <new version> -n {{ .Release.Namespace }} --skip-crds
 Rolling back the chart does not roll back the CRD.
 
+MOVING FROM AN EARLIER OPERATOR (0.1.x): this operator refuses a plain http:// apiBaseURL unless the
+host is localhost, 127.0.0.1 or ::1. A ThothTenant that used http:// to any other host stops
+reconciling after the upgrade (Ready=False, reason ClientConfigError). Before upgrading, switch each
+one to https://. If the workspace uses a private certificate authority, put the CA bundle (PEM) in a
+Secret in the ThothTenant's namespace and name it in spec.caBundleSecretRef (key ca.crt by default).
+During an upgrade the new pod waits for the old pod's leader lease to expire, so expect about 30
+seconds with nothing reconciling.
+
+ROLLING BACK: do not roll the operator back to an older version while any ThothTenant uses
+spec.caBundleSecretRef or has held policy bundle changes in status.pendingPolicyBundles. An older
+operator ignores the CA bundle (the tenant fails its next TLS call) and does not know about held
+changes (it can publish the same bundle again and report it as applied). Delete or edit those
+ThothTenants first.
+
 BEFORE YOU UNINSTALL: delete your ThothTenant resources first.
   kubectl get thothtenants -A
   kubectl delete thothtenants -A --all
