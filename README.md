@@ -98,6 +98,14 @@ Use `decisionMetadataExport.authTokenSecretRef` when your external collector req
 `localhost`, `127.0.0.1` and `::1`, which are trusted by name (the client does not resolve them), so use them
 only for local testing.
 
+## Readiness
+
+`/healthz` is a liveness ping. `/readyz` reports not ready until the informer cache has synced and, with leader
+election on (the default), until the operator is allowed to read its leader-election Lease; a manager that is
+forbidden from the Lease cannot take leadership and reconciles nothing. Set `POD_NAMESPACE` from the downward
+API (`fieldRef: metadata.namespace`) so the check reads the Lease in the right namespace; without it the
+operator uses the in-cluster service account namespace.
+
 ## Custom CA
 
 If the workspace API is served with a certificate signed by a private CA, set

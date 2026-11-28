@@ -42,7 +42,7 @@ func main() {
 		Metrics:                metricsserver.Options{BindAddress: metricsAddr},
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         leaderElection,
-		LeaderElectionID:       "thoth-operator.platform.atensecurity.com",
+		LeaderElectionID:       leaderElectionID,
 	}
 	setupLog := ctrl.Log.WithName("setup")
 	namespaces, err := parseWatchNamespaces(watchNamespace)
@@ -72,7 +72,7 @@ func main() {
 		setupLog.Error(err, "unable to add the healthz check")
 		os.Exit(1)
 	}
-	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
+	if err := mgr.AddReadyzCheck("readyz", logReadinessChanges(readinessCheck(mgr.GetCache(), mgr.GetAPIReader(), podNamespace(), leaderElection), ctrl.Log.WithName("readiness"))); err != nil {
 		setupLog.Error(err, "unable to add the readyz check")
 		os.Exit(1)
 	}
