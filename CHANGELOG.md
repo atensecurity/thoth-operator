@@ -4,9 +4,22 @@ All notable changes to `thoth-operator` are documented in this file.
 
 ## Unreleased
 
+### Added
+
+- `ThothTenant` can manage your MCP vendor registry with `spec.mcpVendorRegistry`: list the vendors you
+  approve, mark them observe-only, and choose whether approved vendors pass through. Applied vendors are
+  reported in `status.appliedMcpVendors`.
+- `spec.mcpInventoryReport` takes a periodic snapshot of the MCP endpoints your agents call (a window of 1 to
+  4320 hours) and reports the counts in status.
+- `spec.mcpCatalogVerify` checks your policy-derived MCP catalog and reports the allowed and blocked tool counts
+  in status.
+
+### Changed
+
 - A trial or self-serve workspace (a 32-character workspace ID) now reaches
   `https://api.atensecurity.com` when no API base URL is configured, instead of a
   `grid.` host that exists only for dedicated tenants.
+- Updated Go dependencies and base images.
 
 ## 0.1.1 - 2026-05-11
 
