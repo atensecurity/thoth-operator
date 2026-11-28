@@ -382,6 +382,37 @@ spec:
                       appliedAt:
                         type: string
                         format: date-time
+                      specHash:
+                        type: string
+                      generation:
+                        type: integer
+                        format: int64
+                pendingPolicyBundles:
+                  type: array
+                  description: Policy bundle changes the workspace is holding for a signed-in org admin to decide. The operator polls them instead of publishing again.
+                  items:
+                    type: object
+                    properties:
+                      name:
+                        type: string
+                      specHash:
+                        type: string
+                      generation:
+                        type: integer
+                        format: int64
+                      changeId:
+                        type: string
+                      expiresAt:
+                        type: string
+                        format: date-time
+                      state:
+                        type: string
+                        enum:
+                          - pending
+                          - rejected
+                          - failed
+                      message:
+                        type: string
                 appliedMcpVendors:
                   type: array
                   items:

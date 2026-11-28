@@ -387,6 +387,13 @@ func (in *ThothTenantStatus) DeepCopyInto(out *ThothTenantStatus) {
 			(*in)[i].DeepCopyInto(&(*out)[i])
 		}
 	}
+	if in.PendingPolicyBundles != nil {
+		in, out := &in.PendingPolicyBundles, &out.PendingPolicyBundles
+		*out = make([]PendingPolicyBundleStatus, len(*in))
+		for i := range *in {
+			(*in)[i].DeepCopyInto(&(*out)[i])
+		}
+	}
 	if in.LastGovernanceEvidenceBackfillAt != nil {
 		in, out := &in.LastGovernanceEvidenceBackfillAt, &out.LastGovernanceEvidenceBackfillAt
 		*out = (*in).DeepCopy()
@@ -474,4 +481,20 @@ func (in *ThothTenantList) DeepCopyObject() runtime.Object {
 		return c
 	}
 	return nil
+}
+
+// DeepCopyInto copies the receiver into out.
+func (in *PendingPolicyBundleStatus) DeepCopyInto(out *PendingPolicyBundleStatus) {
+	*out = *in
+	in.ExpiresAt.DeepCopyInto(&out.ExpiresAt)
+}
+
+// DeepCopy returns a copy of the receiver.
+func (in *PendingPolicyBundleStatus) DeepCopy() *PendingPolicyBundleStatus {
+	if in == nil {
+		return nil
+	}
+	out := new(PendingPolicyBundleStatus)
+	in.DeepCopyInto(out)
+	return out
 }

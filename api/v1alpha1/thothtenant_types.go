@@ -172,6 +172,25 @@ type AppliedPolicyBundleStatus struct {
 	Status          string      `json:"status,omitempty"`
 	EnforcementMode string      `json:"enforcementMode,omitempty"`
 	AppliedAt       metav1.Time `json:"appliedAt,omitempty"`
+	// SpecHash is the hash of the published payload and Generation the tenant
+	// generation it was published for; together they let a retry skip a
+	// bundle that is already applied.
+	SpecHash   string `json:"specHash,omitempty"`
+	Generation int64  `json:"generation,omitempty"`
+}
+
+// PendingPolicyBundleStatus records a policy bundle change the workspace is
+// holding for a signed-in org admin to decide. While it is unexpired the
+// operator polls the change instead of publishing the bundle again.
+type PendingPolicyBundleStatus struct {
+	Name       string      `json:"name,omitempty"`
+	SpecHash   string      `json:"specHash,omitempty"`
+	Generation int64       `json:"generation,omitempty"`
+	ChangeID   string      `json:"changeId,omitempty"`
+	ExpiresAt  metav1.Time `json:"expiresAt,omitempty"`
+	// State is "pending", "rejected" or "failed".
+	State   string `json:"state,omitempty"`
+	Message string `json:"message,omitempty"`
 }
 
 type AppliedMCPVendorStatus struct {
@@ -194,6 +213,7 @@ type ThothTenantStatus struct {
 	LastPolicySyncAt                        *metav1.Time                `json:"lastPolicySyncAt,omitempty"`
 	LastPolicyBundleApplyAt                 *metav1.Time                `json:"lastPolicyBundleApplyAt,omitempty"`
 	AppliedPolicyBundles                    []AppliedPolicyBundleStatus `json:"appliedPolicyBundles,omitempty"`
+	PendingPolicyBundles                    []PendingPolicyBundleStatus `json:"pendingPolicyBundles,omitempty"`
 	AppliedMCPVendors                       []AppliedMCPVendorStatus    `json:"appliedMcpVendors,omitempty"`
 	LastGovernanceEvidenceBackfillAt        *metav1.Time                `json:"lastGovernanceEvidenceBackfillAt,omitempty"`
 	LastGovernanceDecisionFieldBackfillAt   *metav1.Time                `json:"lastGovernanceDecisionFieldBackfillAt,omitempty"`

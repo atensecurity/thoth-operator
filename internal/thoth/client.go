@@ -375,10 +375,110 @@ func (c *Client) GetMDMSyncJob(ctx context.Context, jobID string) (map[string]an
 	return out, err
 }
 
+// CreatePolicyBundle publishes a bundle. A 202 answer means the change is held
+// for a person to approve; it returns a *PendingApprovalError and no bundle.
 func (c *Client) CreatePolicyBundle(ctx context.Context, payload map[string]any) (map[string]any, error) {
 	out := map[string]any{}
-	_, err := c.doJSON(ctx, http.MethodPost, c.tenantPath("policy-bundles"), nil, payload, &out, false)
-	return out, err
+	var status int
+	_, err := c.doJSONStatus(ctx, http.MethodPost, c.tenantPath("policy-bundles"), nil, payload, &out, false, &status)
+	if err != nil {
+		return out, err
+	}
+	if status == http.StatusAccepted {
+		pending := &PendingApprovalError{
+			ChangeID:          stringField(out, "change_id"),
+			Status:            stringField(out, "status"),
+			ApprovalReference: stringField(out, "approval_reference"),
+			Message:           stringField(out, "message"),
+		}
+		if t, perr := time.Parse(time.RFC3339, stringField(out, "expires_at")); perr == nil {
+			pending.ExpiresAt = t
+		}
+		return nil, pending
+	}
+	return out, nil
+}
+
+// PolicyBundleChange is the server's view of a held policy bundle change.
+type PolicyBundleChange struct {
+	ChangeID        string
+	Status          string
+	AppliedBundleID string
+	AppliedVersion  int64
+	FailureReason   string
+	ExpiresAt       time.Time
+	DecidedBy       string
+	Message         string
+}
+
+// GetPolicyBundleChange reads one policy bundle change. The caller's key needs
+// admin read access to policy bundle changes.
+func (c *Client) GetPolicyBundleChange(ctx context.Context, changeID string) (*PolicyBundleChange, error) {
+	id := strings.TrimSpace(changeID)
+	if id == "" || len(id) > 128 {
+		return nil, errors.New("policy bundle change id is empty or too long")
+	}
+	for _, r := range id {
+		ok := r == '-' || r == '_' || (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
+		if !ok {
+			return nil, errors.New("policy bundle change id contains characters other than letters, digits, '-' and '_'")
+		}
+	}
+	out := map[string]any{}
+	path := c.tenantPath("policy-bundle-changes/" + url.PathEscape(id))
+	if _, err := c.doJSON(ctx, http.MethodGet, path, nil, nil, &out, true); err != nil {
+		return nil, err
+	}
+	change := &PolicyBundleChange{
+		ChangeID:        stringField(out, "change_id"),
+		Status:          strings.ToLower(stringField(out, "status")),
+		AppliedBundleID: stringField(out, "applied_bundle_id"),
+		AppliedVersion:  int64(numberField(out, "applied_version")),
+		FailureReason:   stringField(out, "failure_reason"),
+		DecidedBy:       stringField(out, "decided_by"),
+		Message:         stringField(out, "message"),
+	}
+	if t, err := time.Parse(time.RFC3339, stringField(out, "expires_at")); err == nil {
+		change.ExpiresAt = t
+	}
+	return change, nil
+}
+
+func numberField(m map[string]any, key string) float64 {
+	v, _ := m[key].(float64)
+	return v
+}
+
+func stringField(m map[string]any, key string) string {
+	v, _ := m[key].(string)
+	return strings.TrimSpace(v)
+}
+
+// PendingApprovalError reports a change the server accepted but is holding
+// until a signed-in org admin approves it.
+type PendingApprovalError struct {
+	ChangeID          string
+	Status            string
+	ApprovalReference string
+	Message           string
+	ExpiresAt         time.Time
+}
+
+func (e *PendingApprovalError) Error() string {
+	msg := fmt.Sprintf("change %s is pending approval", e.ChangeID)
+	if e.Message != "" {
+		msg += ": " + e.Message
+	}
+	return msg
+}
+
+// IsPendingApproval reports whether err is a *PendingApprovalError.
+func IsPendingApproval(err error) (*PendingApprovalError, bool) {
+	var p *PendingApprovalError
+	if errors.As(err, &p) {
+		return p, true
+	}
+	return nil, false
 }
 
 func (c *Client) ExportDecisionMetadata(ctx context.Context, from time.Time, to time.Time, limit int) (map[string]any, error) {
@@ -423,6 +523,20 @@ func (c *Client) doJSON(
 	payload map[string]any,
 	out any,
 	retryable bool,
+) (map[string]any, error) {
+	return c.doJSONStatus(ctx, method, path, query, payload, out, retryable, nil)
+}
+
+// doJSONStatus is doJSON that also reports the final HTTP status through
+// status when it is not nil.
+func (c *Client) doJSONStatus(
+	ctx context.Context,
+	method, path string,
+	query map[string]string,
+	payload map[string]any,
+	out any,
+	retryable bool,
+	status *int,
 ) (map[string]any, error) {
 	fullURL, err := c.buildURL(path, query)
 	if err != nil {
@@ -493,6 +607,9 @@ func (c *Client) doJSON(
 			return nil, fmt.Errorf("response too large: more than %d bytes", maxResponseBytes)
 		}
 
+		if status != nil {
+			*status = resp.StatusCode
+		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			if out != nil && len(respBody) > 0 {
 				if err := json.Unmarshal(respBody, out); err != nil {

@@ -392,9 +392,7 @@ func TestReconcilePartialBundleApply(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.RequeueAfter != 45*time.Second {
-		t.Fatalf("RequeueAfter = %v", res.RequeueAfter)
-	}
+	inRange(t, res.RequeueAfter, 30*time.Second)
 	got := e.get("main")
 	cond := readyCondition(t, got)
 	if cond.Status != metav1.ConditionFalse || cond.Reason != "PolicyBundleApplyError" {
@@ -410,22 +408,21 @@ func TestReconcilePartialBundleApply(t *testing.T) {
 	if e.api.Count("POST", pPacks) != 0 {
 		t.Fatalf("pack apply ran after a failed bundle")
 	}
-	// Characterization: the first bundle was created remotely but status does
-	// not record it, so the next attempt POSTs bundle one again (create-only
-	// endpoint, so a retry can create a duplicate).
-	if len(got.Status.AppliedPolicyBundles) != 0 {
-		t.Fatalf("partial progress recorded: %+v", got.Status.AppliedPolicyBundles)
+	// The first bundle was created remotely and is recorded at once, so the
+	// next attempt publishes only the second.
+	if len(got.Status.AppliedPolicyBundles) != 1 || got.Status.AppliedPolicyBundles[0].BundleID != "b-1" {
+		t.Fatalf("partial progress not recorded: %+v", got.Status.AppliedPolicyBundles)
 	}
 	e.api.On("POST", pBundles, govResponse{Status: 201, Body: map[string]any{"id": "b-x"}})
 	e.mustReconcile("main")
-	if n := e.api.Count("POST", pBundles); n != 4 {
-		t.Fatalf("after retry bundle POSTs = %d, want 4 (bundle one re-created)", n)
+	if n := e.api.Count("POST", pBundles); n != 3 {
+		t.Fatalf("after retry bundle POSTs = %d, want 3 (only bundle two re-sent)", n)
 	}
 }
 
-// (h) 401/403/422 are treated like outages. Each reconcile re-sends the call and
-// requeues at the same flat 45s.
-func TestReconcileClientErrorsRetriedAtFlatInterval(t *testing.T) {
+// (h) 401/403/422 are permanent: each reconcile re-sends the call and requeues
+// after ten minutes plus up to 20% jitter, not at the outage interval.
+func TestReconcileClientErrorsBackOffForTenMinutes(t *testing.T) {
 	for _, status := range []int{401, 403, 422} {
 		status := status
 		t.Run(http.StatusText(status), func(t *testing.T) {
@@ -443,9 +440,7 @@ func TestReconcileClientErrorsRetriedAtFlatInterval(t *testing.T) {
 				intervals = append(intervals, res.RequeueAfter)
 			}
 			for _, d := range intervals {
-				if d != 45*time.Second {
-					t.Fatalf("intervals = %v, want a flat 45s", intervals)
-				}
+				inRange(t, d, 10*time.Minute)
 			}
 			if n := e.api.Count("PUT", pSettings); n != 3 {
 				t.Fatalf("PUT settings = %d, want 3 (one per reconcile, no in-client retry)", n)
@@ -583,9 +578,7 @@ func TestMDMSyncJobThatNeverCompletesTimesOut(t *testing.T) {
 	go func() { res, _ := e.reconcile("main"); done <- res }()
 	select {
 	case res := <-done:
-		if res.RequeueAfter != 45*time.Second {
-			t.Fatalf("RequeueAfter = %v", res.RequeueAfter)
-		}
+		inRange(t, res.RequeueAfter, 30*time.Second)
 	case <-time.After(10 * time.Second):
 		t.Fatal("reconcile did not honour the 1s MDM sync timeout")
 	}

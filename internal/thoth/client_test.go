@@ -608,3 +608,60 @@ func TestVerifyMCPCatalogPostsPayloadAndEnv(t *testing.T) {
 		t.Fatalf("result.policy_count = %#v", policyCount)
 	}
 }
+
+func TestGetPolicyBundleChange(t *testing.T) {
+	var gotMethod, gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod, gotPath = r.Method, r.URL.EscapedPath()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"change_id":"chg-9_a","status":"approved","applied_bundle_id":"b-7","applied_version":3,"failure_reason":"","expires_at":"2026-12-01T00:00:00Z","decided_by":"admin@example.com","message":"ok"}`))
+	}))
+	defer srv.Close()
+	client, err := NewClient(ClientOptions{TenantID: "acme", APIBaseURL: srv.URL, AuthToken: "tok"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := client.GetPolicyBundleChange(context.Background(), "chg-9_a")
+	if err != nil {
+		t.Fatalf("GetPolicyBundleChange() error = %v", err)
+	}
+	if gotMethod != http.MethodGet || gotPath != "/acme/thoth/policy-bundle-changes/chg-9_a" {
+		t.Fatalf("request = %s %s", gotMethod, gotPath)
+	}
+	if got.ChangeID != "chg-9_a" || got.Status != "approved" || got.AppliedBundleID != "b-7" || got.AppliedVersion != 3 ||
+		got.DecidedBy != "admin@example.com" || got.Message != "ok" || got.ExpiresAt.Year() != 2026 {
+		t.Fatalf("change = %+v", got)
+	}
+
+	for _, bad := range []string{"", "../x", "a/b", "a b", "a?b=1", "a%2Fb", "chg#1", "..", "a\nb"} {
+		gotPath = ""
+		if _, err := client.GetPolicyBundleChange(context.Background(), bad); err == nil {
+			t.Fatalf("id %q accepted", bad)
+		}
+		if gotPath != "" {
+			t.Fatalf("id %q reached the server at %s", bad, gotPath)
+		}
+	}
+}
+
+func TestGetPolicyBundleChangeRetriesTransientErrors(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		_, _ = w.Write([]byte(`{"change_id":"c1","status":"pending"}`))
+	}))
+	defer srv.Close()
+	client, err := NewClient(ClientOptions{TenantID: "acme", APIBaseURL: srv.URL, AuthToken: "tok"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.retry = retryPolicy{base: time.Millisecond, maxWait: time.Millisecond, maxRetryAfter: time.Millisecond}
+	got, err := client.GetPolicyBundleChange(context.Background(), "c1")
+	if err != nil || got.Status != "pending" || calls != 2 {
+		t.Fatalf("got=%+v err=%v calls=%d", got, err, calls)
+	}
+}

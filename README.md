@@ -64,6 +64,21 @@ kubectl apply -f examples/thothtenant.yaml
 - `decisionMetadataExport` (optional periodic export; defaults to internal Moses collector)
 - `caBundleSecretRef` (optional `{name, key}`; see Custom CA below)
 
+### Held policy bundle changes
+
+When the workspace holds a policy bundle publish for approval (a `202 pending_approval` answer), the
+operator records the change in `status.pendingPolicyBundles` (change id, expiry, state) and does not
+publish the bundle again. On each requeue it polls the change until a signed-in org admin decides it:
+an approved change is recorded in `status.appliedPolicyBundles`, a rejected or failed change sets
+`Ready=False` (`PolicyBundleChangeRejected` or `PolicyBundleChangeFailed`) until the bundle is edited,
+and an expired change is published afresh. The operator's API key must be allowed to read policy bundle
+changes (an admin key can).
+
+A pending entry is matched on the bundle's content, so editing something else on the resource keeps
+tracking the same change. If the bundle's own content changes while a change is held, the operator
+publishes the new content as a new change; the old held change stays live on the workspace until it
+expires or a person decides it, because there is no call to cancel it.
+
 ## Decision Metadata Export
 
 `decisionMetadataExport` is designed for model-training pipelines without leaking raw user/tool content:

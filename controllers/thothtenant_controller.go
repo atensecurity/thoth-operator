@@ -3,9 +3,13 @@ package controllers
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math/rand"
 	"net/http"
 	"os"
 	"strings"
@@ -45,6 +49,25 @@ const (
 type ThothTenantReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
+	// Jitter returns a value in [0,1) used to spread requeue intervals by up
+	// to 20%. Nil uses math/rand. Tests inject a fixed value.
+	Jitter func() float64
+}
+
+// withJitter adds up to 20% to d.
+func (r *ThothTenantReconciler) withJitter(d time.Duration) time.Duration {
+	f := rand.Float64
+	if r.Jitter != nil {
+		f = r.Jitter
+	}
+	v := f()
+	if v < 0 {
+		v = 0
+	}
+	if v > 1 {
+		v = 1
+	}
+	return d + time.Duration(float64(d)*0.2*v)
 }
 
 func (r *ThothTenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -106,22 +129,19 @@ func (r *ThothTenantReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	status := tenant.DeepCopy()
 
 	if err := r.reconcileTenantSettings(ctx, &tenant, thothClient, generationChanged); err != nil {
-		r.setNotReadyStatus(ctx, &tenant, "SettingsApplyError", err.Error())
-		return ctrl.Result{RequeueAfter: 45 * time.Second}, nil
+		return r.failResult(ctx, &tenant, "SettingsApplyError", err.Error(), err)
 	}
 
 	if generationChanged {
 		if tenant.Spec.MCPVendorRegistry != nil {
 			appliedVendors, mcpErr := r.reconcileMCPVendorRegistry(ctx, &tenant, thothClient)
 			if mcpErr != nil {
-				r.setNotReadyStatus(ctx, &tenant, "MCPVendorRegistryError", mcpErr.Error())
-				return ctrl.Result{RequeueAfter: 45 * time.Second}, nil
+				return r.failResult(ctx, &tenant, "MCPVendorRegistryError", mcpErr.Error(), mcpErr)
 			}
 			tenant.Status.AppliedMCPVendors = appliedVendors
 		} else if len(tenant.Status.AppliedMCPVendors) > 0 {
 			if cleanupErr := r.deleteAppliedMCPVendors(ctx, thothClient, tenant.Status.AppliedMCPVendors); cleanupErr != nil {
-				r.setNotReadyStatus(ctx, &tenant, "MCPVendorRegistryCleanupError", cleanupErr.Error())
-				return ctrl.Result{RequeueAfter: 45 * time.Second}, nil
+				return r.failResult(ctx, &tenant, "MCPVendorRegistryCleanupError", cleanupErr.Error(), cleanupErr)
 			}
 			tenant.Status.AppliedMCPVendors = nil
 		}
@@ -131,8 +151,7 @@ func (r *ThothTenantReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		windowHours := normalizeMCPInventoryWindowHours(tenant.Spec.MCPInventoryReport.WindowHours)
 		report, inventoryErr := thothClient.GetMCPInventoryReport(ctx, windowHours)
 		if inventoryErr != nil {
-			r.setNotReadyStatus(ctx, &tenant, "MCPInventoryReportError", inventoryErr.Error())
-			return ctrl.Result{RequeueAfter: 45 * time.Second}, nil
+			return r.failResult(ctx, &tenant, "MCPInventoryReportError", inventoryErr.Error(), inventoryErr)
 		}
 
 		endpointCount, unapprovedEndpoints, unapprovedCalls := summarizeMCPInventoryReport(report)
@@ -148,14 +167,12 @@ func (r *ThothTenantReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if tenant.Spec.MCPCatalogVerify != nil && tenant.Spec.MCPCatalogVerify.Enabled {
 		environment, payload, payloadErr := mcpCatalogVerifyPayload(*tenant.Spec.MCPCatalogVerify)
 		if payloadErr != nil {
-			r.setNotReadyStatus(ctx, &tenant, "MCPCatalogVerifyConfigError", payloadErr.Error())
-			return ctrl.Result{RequeueAfter: 45 * time.Second}, nil
+			return r.failResult(ctx, &tenant, "MCPCatalogVerifyConfigError", payloadErr.Error(), payloadErr)
 		}
 
 		result, verifyErr := thothClient.VerifyMCPCatalog(ctx, environment, payload)
 		if verifyErr != nil {
-			r.setNotReadyStatus(ctx, &tenant, "MCPCatalogVerifyError", verifyErr.Error())
-			return ctrl.Result{RequeueAfter: 45 * time.Second}, nil
+			return r.failResult(ctx, &tenant, "MCPCatalogVerifyError", verifyErr.Error(), verifyErr)
 		}
 
 		now := metav1.Now()
@@ -169,20 +186,17 @@ func (r *ThothTenantReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if tenant.Spec.MDMProvider != nil {
 		payload, mdmErr := r.mdmPayload(ctx, &tenant)
 		if mdmErr != nil {
-			r.setNotReadyStatus(ctx, &tenant, "MDMConfigError", mdmErr.Error())
-			return ctrl.Result{RequeueAfter: 45 * time.Second}, nil
+			return r.failResult(ctx, &tenant, "MDMConfigError", mdmErr.Error(), mdmErr)
 		}
 		if mdmErr := thothClient.UpsertMDMProvider(ctx, payload); mdmErr != nil {
-			r.setNotReadyStatus(ctx, &tenant, "MDMApplyError", mdmErr.Error())
-			return ctrl.Result{RequeueAfter: 45 * time.Second}, nil
+			return r.failResult(ctx, &tenant, "MDMApplyError", mdmErr.Error(), mdmErr)
 		}
 	}
 
 	if generationChanged && tenant.Spec.MDMSync != nil && tenant.Spec.MDMSync.Enabled {
 		jobID, jobStatus, syncErr := r.runMDMSync(ctx, &tenant, thothClient)
 		if syncErr != nil {
-			r.setNotReadyStatus(ctx, &tenant, "MDMSyncError", syncErr.Error())
-			return ctrl.Result{RequeueAfter: 45 * time.Second}, nil
+			return r.failResult(ctx, &tenant, "MDMSyncError", syncErr.Error(), syncErr)
 		}
 		now := metav1.Now()
 		tenant.Status.LastMDMSyncAt = &now
@@ -191,10 +205,18 @@ func (r *ThothTenantReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 
 	if generationChanged && len(tenant.Spec.PolicyBundles) > 0 {
-		bundles, bundleErr := r.applyPolicyBundles(ctx, thothClient, tenant.Spec.PolicyBundles)
+		bundles, bundleErr := r.applyPolicyBundles(ctx, &tenant, thothClient)
+		if pending, ok := thoth.IsPendingApproval(bundleErr); ok {
+			r.setNotReadyStatus(ctx, &tenant, "PolicyBundlePendingApproval", pendingApprovalMessage(pending, bundleErr))
+			return ctrl.Result{RequeueAfter: pendingApprovalRequeue}, nil
+		}
+		var changeErr *policyBundleChangeError
+		if errors.As(bundleErr, &changeErr) {
+			r.setNotReadyStatus(ctx, &tenant, changeErr.Reason, changeErr.Message)
+			return ctrl.Result{RequeueAfter: r.withJitter(permanentErrorRequeue)}, nil
+		}
 		if bundleErr != nil {
-			r.setNotReadyStatus(ctx, &tenant, "PolicyBundleApplyError", bundleErr.Error())
-			return ctrl.Result{RequeueAfter: 45 * time.Second}, nil
+			return r.failResult(ctx, &tenant, "PolicyBundleApplyError", bundleErr.Error(), bundleErr)
 		}
 		tenant.Status.AppliedPolicyBundles = bundles
 		now := metav1.Now()
@@ -205,12 +227,10 @@ func (r *ThothTenantReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		for i, assignment := range tenant.Spec.PackAssignments {
 			payload, payloadErr := packAssignmentPayload(assignment)
 			if payloadErr != nil {
-				r.setNotReadyStatus(ctx, &tenant, "PackAssignmentConfigError", fmt.Sprintf("packAssignments[%d]: %v", i, payloadErr))
-				return ctrl.Result{RequeueAfter: 45 * time.Second}, nil
+				return r.failResult(ctx, &tenant, "PackAssignmentConfigError", fmt.Sprintf("packAssignments[%d]: %v", i, payloadErr), payloadErr)
 			}
 			if applyErr := thothClient.ApplyPacksBulk(ctx, payload); applyErr != nil {
-				r.setNotReadyStatus(ctx, &tenant, "PackAssignmentApplyError", fmt.Sprintf("packAssignments[%d]: %v", i, applyErr))
-				return ctrl.Result{RequeueAfter: 45 * time.Second}, nil
+				return r.failResult(ctx, &tenant, "PackAssignmentApplyError", fmt.Sprintf("packAssignments[%d]: %v", i, applyErr), applyErr)
 			}
 		}
 	}
@@ -218,8 +238,7 @@ func (r *ThothTenantReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if generationChanged && tenant.Spec.GovernanceEvidenceBackfill != nil && tenant.Spec.GovernanceEvidenceBackfill.Enabled {
 		payload := governanceEvidenceBackfillPayload(*tenant.Spec.GovernanceEvidenceBackfill)
 		if _, backfillErr := thothClient.BackfillGovernanceEvidence(ctx, payload); backfillErr != nil {
-			r.setNotReadyStatus(ctx, &tenant, "GovernanceEvidenceBackfillError", backfillErr.Error())
-			return ctrl.Result{RequeueAfter: 45 * time.Second}, nil
+			return r.failResult(ctx, &tenant, "GovernanceEvidenceBackfillError", backfillErr.Error(), backfillErr)
 		}
 		now := metav1.Now()
 		tenant.Status.LastGovernanceEvidenceBackfillAt = &now
@@ -228,8 +247,7 @@ func (r *ThothTenantReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if generationChanged && tenant.Spec.GovernanceDecisionFieldBackfill != nil && tenant.Spec.GovernanceDecisionFieldBackfill.Enabled {
 		payload := governanceDecisionFieldBackfillPayload(*tenant.Spec.GovernanceDecisionFieldBackfill)
 		if _, backfillErr := thothClient.BackfillGovernanceDecisionFields(ctx, payload); backfillErr != nil {
-			r.setNotReadyStatus(ctx, &tenant, "GovernanceDecisionFieldBackfillError", backfillErr.Error())
-			return ctrl.Result{RequeueAfter: 45 * time.Second}, nil
+			return r.failResult(ctx, &tenant, "GovernanceDecisionFieldBackfillError", backfillErr.Error(), backfillErr)
 		}
 		now := metav1.Now()
 		tenant.Status.LastGovernanceDecisionFieldBackfillAt = &now
@@ -241,8 +259,7 @@ func (r *ThothTenantReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			recordCount, approvalCount, exportErr := r.exportDecisionMetadata(ctx, &tenant, thothClient)
 			if exportErr != nil {
 				tenant.Status.LastDecisionMetadataExportStatus = "error: " + exportErr.Error()
-				r.setNotReadyStatus(ctx, &tenant, "DecisionMetadataExportError", exportErr.Error())
-				return ctrl.Result{RequeueAfter: 60 * time.Second}, nil
+				return r.failResult(ctx, &tenant, "DecisionMetadataExportError", exportErr.Error(), exportErr)
 			}
 			now := metav1.Now()
 			tenant.Status.LastDecisionMetadataExportAt = &now
@@ -254,8 +271,7 @@ func (r *ThothTenantReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	if generationChanged && tenant.Spec.PolicySync {
 		if syncErr := thothClient.TriggerPolicySync(ctx); syncErr != nil {
-			r.setNotReadyStatus(ctx, &tenant, "PolicySyncError", syncErr.Error())
-			return ctrl.Result{RequeueAfter: 45 * time.Second}, nil
+			return r.failResult(ctx, &tenant, "PolicySyncError", syncErr.Error(), syncErr)
 		}
 		now := metav1.Now()
 		tenant.Status.LastPolicySyncAt = &now
@@ -300,8 +316,17 @@ func (r *ThothTenantReconciler) reconcileTenantSettings(
 ) error {
 	existing := map[string]any{}
 	current, err := thothClient.GetTenantSettings(ctx)
-	if err == nil && len(current) > 0 {
-		existing = current
+	switch {
+	case err == nil:
+		if len(current) > 0 {
+			existing = current
+		}
+	case thoth.IsNotFound(err):
+		// No settings yet: start from the spec alone.
+	default:
+		// Sending a PUT built from the spec alone would replace whatever the
+		// workspace holds, so stop here.
+		return fmt.Errorf("read current settings: %w", err)
 	}
 
 	payload := cloneMap(existing)
@@ -434,26 +459,154 @@ func pollMDMSyncJob(ctx context.Context, thothClient *thoth.Client, jobID string
 	}
 }
 
+func pendingApprovalMessage(p *thoth.PendingApprovalError, err error) string {
+	msg := fmt.Sprintf("%v. Change %s is held until a signed-in org admin approves it", err, p.ChangeID)
+	if !p.ExpiresAt.IsZero() {
+		msg += " (expires " + p.ExpiresAt.UTC().Format(time.RFC3339) + ")"
+	}
+	return msg + "; the operator tracks it in status.pendingPolicyBundles and records the bundle once it is approved."
+}
+
+func policyBundleSpecHash(payload map[string]any) string {
+	raw, _ := json.Marshal(payload) // map keys marshal in sorted order
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// heldChangeLifetime is how long the workspace holds a change for approval; it
+// stands in when a 202 answer carries no expiry.
+const heldChangeLifetime = 14 * 24 * time.Hour
+
+// policyBundleChangeError reports a held change that a person rejected or that
+// failed to apply. It is permanent until the spec changes.
+type policyBundleChangeError struct {
+	Reason  string
+	Message string
+}
+
+func (e *policyBundleChangeError) Error() string { return e.Message }
+
+func bundleChangeError(state, name, changeID, detail string) *policyBundleChangeError {
+	reason, verb := "PolicyBundleChangeRejected", "was rejected"
+	if state == pendingStateFailed {
+		reason, verb = "PolicyBundleChangeFailed", "failed to apply"
+	}
+	msg := fmt.Sprintf("policy bundle %q: change %s %s", name, changeID, verb)
+	if detail != "" {
+		msg += ": " + detail
+	}
+	return &policyBundleChangeError{
+		Reason:  reason,
+		Message: msg + "; edit the bundle in the spec to publish a new change.",
+	}
+}
+
+const (
+	pendingStatePending  = "pending"
+	pendingStateRejected = "rejected"
+	pendingStateFailed   = "failed"
+)
+
+func findPendingBundle(list []platformv1alpha1.PendingPolicyBundleStatus, name string) *platformv1alpha1.PendingPolicyBundleStatus {
+	for i := range list {
+		if list[i].Name == name {
+			return &list[i]
+		}
+	}
+	return nil
+}
+
+func withoutPendingBundle(list []platformv1alpha1.PendingPolicyBundleStatus, name string) []platformv1alpha1.PendingPolicyBundleStatus {
+	var next []platformv1alpha1.PendingPolicyBundleStatus
+	for _, p := range list {
+		if p.Name != name {
+			next = append(next, p)
+		}
+	}
+	return next
+}
+
+// applyPolicyBundles publishes each bundle for the current generation and
+// records it in status as soon as it is published, so a retry after a failure
+// partway through the list does not publish bundles that are already applied.
+// A bundle the workspace holds for approval is recorded in
+// status.pendingPolicyBundles and polled on later reconciles rather than
+// published again; the call returns a *thoth.PendingApprovalError while it is
+// held, and a *policyBundleChangeError once it is rejected or failed.
 func (r *ThothTenantReconciler) applyPolicyBundles(
 	ctx context.Context,
+	tenant *platformv1alpha1.ThothTenant,
 	thothClient *thoth.Client,
-	specs []platformv1alpha1.PolicyBundleSpec,
 ) ([]platformv1alpha1.AppliedPolicyBundleStatus, error) {
+	specs := tenant.Spec.PolicyBundles
 	if len(specs) == 0 {
 		return nil, nil
 	}
+
+	// Drop pending entries for bundles that are no longer in the spec.
+	inSpec := make(map[string]bool, len(specs))
+	for _, spec := range specs {
+		inSpec[spec.Name] = true
+	}
+	kept := make([]platformv1alpha1.PendingPolicyBundleStatus, 0, len(tenant.Status.PendingPolicyBundles))
+	for _, p := range tenant.Status.PendingPolicyBundles {
+		if inSpec[p.Name] {
+			kept = append(kept, p)
+		}
+	}
+	if len(kept) != len(tenant.Status.PendingPolicyBundles) {
+		if err := r.patchBundleProgress(ctx, tenant, tenant.Status.AppliedPolicyBundles, kept); err != nil {
+			return nil, fmt.Errorf("policyBundles record progress: %w", err)
+		}
+	}
+
 	applied := make([]platformv1alpha1.AppliedPolicyBundleStatus, 0, len(specs))
 	for i, spec := range specs {
 		payload, err := policyBundlePayload(spec)
 		if err != nil {
 			return nil, fmt.Errorf("policyBundles[%d]: %w", i, err)
 		}
+		hash := policyBundleSpecHash(payload)
+		if prior := findAppliedBundle(tenant.Status.AppliedPolicyBundles, spec.Name, hash, tenant.Generation); prior != nil {
+			applied = append(applied, *prior)
+			continue
+		}
+
+		if pend := findPendingBundle(tenant.Status.PendingPolicyBundles, spec.Name); pend != nil {
+			entry, err := r.resolvePendingBundle(ctx, tenant, thothClient, i, spec, payload, hash, *pend)
+			if err != nil {
+				return nil, err
+			}
+			if entry != nil {
+				applied = append(applied, *entry)
+				continue
+			}
+		}
+
 		row, err := thothClient.CreatePolicyBundle(ctx, payload)
+		if held, ok := thoth.IsPendingApproval(err); ok {
+			expires := held.ExpiresAt
+			if expires.IsZero() {
+				expires = time.Now().Add(heldChangeLifetime)
+			}
+			next := append(withoutPendingBundle(tenant.Status.PendingPolicyBundles, spec.Name), platformv1alpha1.PendingPolicyBundleStatus{
+				Name:       spec.Name,
+				SpecHash:   hash,
+				Generation: tenant.Generation,
+				ChangeID:   held.ChangeID,
+				ExpiresAt:  metav1.NewTime(expires),
+				State:      pendingStatePending,
+			})
+			if perr := r.patchBundleProgress(ctx, tenant, tenant.Status.AppliedPolicyBundles, next); perr != nil {
+				return nil, fmt.Errorf("policyBundles[%d] record pending change: %w", i, perr)
+			}
+			return nil, held
+		}
 		if err != nil {
 			return nil, fmt.Errorf("policyBundles[%d] create: %w", i, err)
 		}
-		applied = append(applied, platformv1alpha1.AppliedPolicyBundleStatus{
-			Name:            strings.TrimSpace(stringFromAny(row["name"])),
+		entry := platformv1alpha1.AppliedPolicyBundleStatus{
+			Name:            strings.TrimSpace(firstNonEmpty(stringFromAny(row["name"]), spec.Name)),
 			BundleID:        strings.TrimSpace(stringFromAny(row["id"])),
 			Framework:       strings.TrimSpace(firstNonEmpty(stringFromAny(row["framework"]), spec.Framework)),
 			Version:         int64(floatFromAny(row["version"])),
@@ -461,9 +614,159 @@ func (r *ThothTenantReconciler) applyPolicyBundles(
 			Status:          strings.TrimSpace(firstNonEmpty(stringFromAny(row["status"]), stringFromAny(payload["status"]))),
 			EnforcementMode: strings.TrimSpace(firstNonEmpty(stringFromAny(row["enforcement_mode"]), stringFromAny(payload["enforcement_mode"]))),
 			AppliedAt:       metav1.Now(),
-		})
+			SpecHash:        hash,
+			Generation:      tenant.Generation,
+		}
+		applied = append(applied, entry)
+		if err := r.recordAppliedBundle(ctx, tenant, spec.Name, entry); err != nil {
+			return nil, fmt.Errorf("policyBundles[%d] record progress: %w", i, err)
+		}
 	}
 	return applied, nil
+}
+
+// resolvePendingBundle decides what to do with a recorded held change for spec.
+// It returns an applied entry when the change was approved, nil when the caller
+// should publish afresh (the entry is dropped), or an error that stops the
+// list: a *thoth.PendingApprovalError while the change is still held, a
+// *policyBundleChangeError once it is rejected or failed, or the poll error.
+func (r *ThothTenantReconciler) resolvePendingBundle(
+	ctx context.Context,
+	tenant *platformv1alpha1.ThothTenant,
+	thothClient *thoth.Client,
+	index int,
+	spec platformv1alpha1.PolicyBundleSpec,
+	payload map[string]any,
+	hash string,
+	pend platformv1alpha1.PendingPolicyBundleStatus,
+) (*platformv1alpha1.AppliedPolicyBundleStatus, error) {
+	drop := func() error {
+		if err := r.patchBundleProgress(ctx, tenant, tenant.Status.AppliedPolicyBundles, withoutPendingBundle(tenant.Status.PendingPolicyBundles, spec.Name)); err != nil {
+			return fmt.Errorf("policyBundles[%d] record progress: %w", index, err)
+		}
+		return nil
+	}
+	if pend.SpecHash != hash {
+		// The bundle content changed. The old held change stays live on the
+		// workspace and can still be approved (there is no cancel call); this
+		// bundle is published again as a new change.
+		return nil, drop()
+	}
+	if pend.Generation != tenant.Generation {
+		// An unrelated edit to the resource: the held bundle is the same, so
+		// keep tracking its change under the new generation instead of
+		// publishing a second one.
+		pend.Generation = tenant.Generation
+		next := append(withoutPendingBundle(tenant.Status.PendingPolicyBundles, spec.Name), pend)
+		if err := r.patchBundleProgress(ctx, tenant, tenant.Status.AppliedPolicyBundles, next); err != nil {
+			return nil, fmt.Errorf("policyBundles[%d] record progress: %w", index, err)
+		}
+	}
+	if pend.State == pendingStateRejected || pend.State == pendingStateFailed {
+		return nil, bundleChangeError(pend.State, spec.Name, pend.ChangeID, pend.Message)
+	}
+	if !time.Now().Before(pend.ExpiresAt.Time) {
+		return nil, drop()
+	}
+
+	change, err := thothClient.GetPolicyBundleChange(ctx, pend.ChangeID)
+	if err != nil {
+		return nil, fmt.Errorf("policyBundles[%d] read change %s: %w", index, pend.ChangeID, err)
+	}
+	// Act only on a response that is about the change this operator holds and,
+	// for an approval, that names the bundle the server applied. Anything else
+	// is treated as still pending rather than recorded as applied.
+	if change.ChangeID != pend.ChangeID {
+		log.FromContext(ctx).Info("policy bundle change response does not match the held change; treating it as pending",
+			"held", pend.ChangeID, "returned", change.ChangeID)
+		return nil, &thoth.PendingApprovalError{ChangeID: pend.ChangeID, Status: "unconfirmed", ExpiresAt: pend.ExpiresAt.Time}
+	}
+	if change.Status == "approved" && (change.AppliedBundleID == "" || change.AppliedVersion <= 0) {
+		log.FromContext(ctx).Info("policy bundle change is approved but names no applied bundle; treating it as pending", "change", pend.ChangeID)
+		return nil, &thoth.PendingApprovalError{ChangeID: pend.ChangeID, Status: "approved without an applied bundle", ExpiresAt: pend.ExpiresAt.Time}
+	}
+	switch change.Status {
+	case "approved":
+		entry := platformv1alpha1.AppliedPolicyBundleStatus{
+			Name:            spec.Name,
+			BundleID:        change.AppliedBundleID,
+			Framework:       spec.Framework,
+			Version:         change.AppliedVersion,
+			Status:          stringFromAny(payload["status"]),
+			EnforcementMode: stringFromAny(payload["enforcement_mode"]),
+			AppliedAt:       metav1.Now(),
+			SpecHash:        hash,
+			Generation:      tenant.Generation,
+		}
+		if err := r.recordAppliedBundle(ctx, tenant, spec.Name, entry); err != nil {
+			return nil, fmt.Errorf("policyBundles[%d] record progress: %w", index, err)
+		}
+		return &entry, nil
+	case "rejected", "failed":
+		state := pendingStateRejected
+		detail := change.Message
+		if change.Status == "failed" {
+			state = pendingStateFailed
+			detail = firstNonEmpty(change.FailureReason, change.Message)
+		}
+		next := withoutPendingBundle(tenant.Status.PendingPolicyBundles, spec.Name)
+		pend.State, pend.Message = state, detail
+		next = append(next, pend)
+		if err := r.patchBundleProgress(ctx, tenant, tenant.Status.AppliedPolicyBundles, next); err != nil {
+			return nil, fmt.Errorf("policyBundles[%d] record progress: %w", index, err)
+		}
+		return nil, bundleChangeError(state, spec.Name, pend.ChangeID, detail)
+	case "expired":
+		return nil, drop()
+	}
+	// pending, applying, or a status this operator does not know: keep waiting.
+	return nil, &thoth.PendingApprovalError{ChangeID: pend.ChangeID, Status: change.Status, ExpiresAt: pend.ExpiresAt.Time}
+}
+
+func findAppliedBundle(list []platformv1alpha1.AppliedPolicyBundleStatus, specName, hash string, generation int64) *platformv1alpha1.AppliedPolicyBundleStatus {
+	for i := range list {
+		e := &list[i]
+		if e.SpecHash == hash && e.Generation == generation && (e.Name == specName || specName == "") {
+			return e
+		}
+	}
+	return nil
+}
+
+// recordAppliedBundle adds entry to status.appliedPolicyBundles in memory and
+// patches it to the API server straight away, together with the removal of any
+// pending entry for the bundle.
+func (r *ThothTenantReconciler) recordAppliedBundle(ctx context.Context, tenant *platformv1alpha1.ThothTenant, specName string, entry platformv1alpha1.AppliedPolicyBundleStatus) error {
+	next := make([]platformv1alpha1.AppliedPolicyBundleStatus, 0, len(tenant.Status.AppliedPolicyBundles)+1)
+	for _, e := range tenant.Status.AppliedPolicyBundles {
+		if e.Name != entry.Name && e.Name != specName {
+			next = append(next, e)
+		}
+	}
+	next = append(next, entry)
+	return r.patchBundleProgress(ctx, tenant, next, withoutPendingBundle(tenant.Status.PendingPolicyBundles, specName))
+}
+
+// patchBundleProgress sets the applied and pending bundle lists in memory and
+// patches them to the API server straight away. The patch goes through a copy
+// so that status changes made earlier in this reconcile (which the final patch
+// sends) are neither lost nor sent early.
+func (r *ThothTenantReconciler) patchBundleProgress(
+	ctx context.Context,
+	tenant *platformv1alpha1.ThothTenant,
+	applied []platformv1alpha1.AppliedPolicyBundleStatus,
+	pending []platformv1alpha1.PendingPolicyBundleStatus,
+) error {
+	base := tenant.DeepCopy()
+	patched := tenant.DeepCopy()
+	patched.Status.AppliedPolicyBundles = applied
+	patched.Status.PendingPolicyBundles = pending
+	if err := r.Status().Patch(ctx, patched, client.MergeFrom(base)); err != nil {
+		return err
+	}
+	tenant.Status.AppliedPolicyBundles = applied
+	tenant.Status.PendingPolicyBundles = pending
+	return nil
 }
 
 func (r *ThothTenantReconciler) exportDecisionMetadata(
@@ -1279,6 +1582,35 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+const (
+	permanentErrorRequeue  = 10 * time.Minute
+	transientErrorRequeue  = 30 * time.Second
+	pendingApprovalRequeue = 5 * time.Minute
+)
+
+// requeueForError classifies err. A permanent client error (400, 401, 403,
+// 404, 422 and other 4xx that a retry cannot fix) waits ten minutes; rate
+// limits, server errors, timeouts, network errors and anything else wait
+// thirty seconds. Both get up to 20% jitter.
+func (r *ThothTenantReconciler) requeueForError(err error) time.Duration {
+	var apiErr *thoth.APIError
+	if errors.As(err, &apiErr) {
+		switch {
+		case apiErr.StatusCode == http.StatusRequestTimeout, apiErr.StatusCode == http.StatusTooManyRequests:
+			return r.withJitter(transientErrorRequeue)
+		case apiErr.StatusCode >= 400 && apiErr.StatusCode < 500:
+			return r.withJitter(permanentErrorRequeue)
+		}
+	}
+	return r.withJitter(transientErrorRequeue)
+}
+
+// failResult marks the tenant NotReady and returns the requeue for err.
+func (r *ThothTenantReconciler) failResult(ctx context.Context, tenant *platformv1alpha1.ThothTenant, reason, message string, err error) (ctrl.Result, error) {
+	r.setNotReadyStatus(ctx, tenant, reason, message)
+	return ctrl.Result{RequeueAfter: r.requeueForError(err)}, nil
 }
 
 func (r *ThothTenantReconciler) setNotReadyStatus(ctx context.Context, tenant *platformv1alpha1.ThothTenant, reason, message string) {
