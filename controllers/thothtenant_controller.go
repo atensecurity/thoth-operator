@@ -57,7 +57,15 @@ type ThothTenantReconciler struct {
 	// Jitter returns a value in [0,1) used to spread requeue intervals by up
 	// to 20%. Nil uses math/rand. Tests inject a fixed value.
 	Jitter func() float64
+	// DeleteGracePeriod is how long a resource with deletionPolicy Delete waits for the workspace
+	// client to become buildable (credentials and access present) before it gives up and releases
+	// the resource, leaving its vendors in place. Zero uses defaultDeleteGracePeriod.
+	DeleteGracePeriod time.Duration
 }
+
+// defaultDeleteGracePeriod is long enough to ride out a restart or a briefly missing Secret and short
+// enough that deleting a whole namespace (which removes the credentials first) finishes by itself.
+const defaultDeleteGracePeriod = 10 * time.Minute
 
 // withJitter adds up to 20% to d.
 func (r *ThothTenantReconciler) withJitter(d time.Duration) time.Duration {
@@ -1024,9 +1032,16 @@ func (r *ThothTenantReconciler) reconcileDelete(ctx context.Context, tenant *pla
 		}
 		thothClient, _, err := r.newThothClient(ctx, tenant)
 		if err != nil {
-			return blocked("ClientUnavailable", err)
-		}
-		if err := r.deleteAppliedMCPVendors(ctx, thothClient, tenant.Status.AppliedMCPVendors); err != nil {
+			if r.deleteGraceExpired(tenant) {
+				// The credentials or the operator's access are gone, as when a whole namespace is
+				// deleted. Waiting longer cannot help: release the resource and leave the vendors in
+				// the workspace, as Retain would, and say so in the log.
+				log.FromContext(ctx).Info("giving up removing vendors: the workspace client cannot be built; releasing the resource and leaving its vendors in the workspace",
+					"namespace", tenant.Namespace, "name", tenant.Name, "error", err.Error(), "vendors", len(tenant.Status.AppliedMCPVendors))
+			} else {
+				return blocked("ClientUnavailable", err)
+			}
+		} else if err := r.deleteAppliedMCPVendors(ctx, thothClient, tenant.Status.AppliedMCPVendors); err != nil {
 			return blocked("VendorDeleteFailed", err)
 		}
 	}
@@ -2024,4 +2039,16 @@ func exportDialControl(network, address string, _ syscall.RawConn) error {
 		}
 	}
 	return nil
+}
+
+// deleteGraceExpired reports whether the resource has been terminating for longer than the grace period.
+func (r *ThothTenantReconciler) deleteGraceExpired(tenant *platformv1alpha1.ThothTenant) bool {
+	if tenant.DeletionTimestamp == nil {
+		return false
+	}
+	grace := r.DeleteGracePeriod
+	if grace <= 0 {
+		grace = defaultDeleteGracePeriod
+	}
+	return time.Since(tenant.DeletionTimestamp.Time) >= grace
 }

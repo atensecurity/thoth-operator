@@ -124,12 +124,15 @@ is released, or remove the finalizer by hand.
 resource at a different workspace first, or the vendor was recorded by an older operator version (which kept no
 workspace), it is left alone and a log line says so.
 
-`Delete` also needs the operator to reach the workspace with the resource's credentials. **It is not safe to
-delete a whole namespace that holds a `Delete` resource:** the credential Secret and the operator's access to
-that namespace can be gone before the resource, the vendors are not removed, and the resource stays in
-`Terminating` (the operator may not even be able to write a `DeletionBlocked` condition). Delete the
-`ThothTenant` resources first, or set `spec.deletionPolicy: Retain` before deleting the namespace. To recover a
-stuck resource, release the finalizer; the vendors then stay in the workspace:
+`Delete` also needs the operator to reach the workspace with the resource's credentials. If you delete a whole
+namespace, the credential Secret and the operator's access to that namespace can be gone before the resource.
+The operator then cannot build its workspace client, so it keeps the resource `Terminating` (with
+`DeletionBlocked` when it can still write it) for a grace period of 10 minutes, then gives up: it releases the
+resource, logs that it did so, and **leaves the vendors in the workspace**, as `Retain` would. For a clean
+removal, delete the `ThothTenant` resources first (or set `spec.deletionPolicy: Retain` if you do not want
+anything removed). A workspace that is reachable but refuses a vendor delete is not given up on: the finalizer
+stays and the delete is retried. To release a stuck resource yourself, patch the finalizer away; the vendors then
+stay in the workspace:
 
 ```bash
 kubectl patch thothtenant <name> -n <namespace> --type=merge -p '{"metadata":{"finalizers":null}}'

@@ -31,14 +31,20 @@ func hasFinalizer(tn *platformv1alpha1.ThothTenant) bool {
 // recorded vendors, and (when deleting) a deletion timestamp.
 func deletionEnv(t *testing.T, policy platformv1alpha1.DeletionPolicy, finalizer, deleting bool) *reconcileEnv {
 	t.Helper()
+	return deletionEnvSince(t, policy, finalizer, deleting, 0)
+}
+
+// deletionEnvSince is deletionEnv with the deletion timestamp that long ago.
+func deletionEnvSince(t *testing.T, policy platformv1alpha1.DeletionPolicy, finalizer, deleting bool, since time.Duration) *reconcileEnv {
+	t.Helper()
 	tn := tenantObj("main", "")
 	tn.Spec.DeletionPolicy = policy
 	if finalizer {
 		tn.Finalizers = []string{platformv1alpha1.ThothTenantFinalizer}
 	}
 	if deleting {
-		now := metav1.Now()
-		tn.DeletionTimestamp = &now
+		at := metav1.NewTime(time.Now().Add(-since))
+		tn.DeletionTimestamp = &at
 	}
 	tn.Status.AppliedMCPVendors = []platformv1alpha1.AppliedMCPVendorStatus{{VendorID: "v1"}, {VendorID: "v2"}}
 	e := newReconcileEnv(t, tn, authSecretObj())
@@ -216,5 +222,57 @@ func TestDeletionPolicyDeleteLeavesVendorsWithNoRecordedWorkspace(t *testing.T) 
 	}
 	if n := e.api.Count("DELETE", pVendor1) + e.api.Count("DELETE", pVendor2); n != 0 {
 		t.Fatalf("legacy vendor entries were deleted: %v", methodPaths(e.api.Requests()))
+	}
+}
+
+// When the credentials are gone (a namespace delete removes the Secret first) the resource waits for the
+// grace period and then releases itself, leaving the vendors in the workspace.
+func TestDeletionPolicyDeleteGivesUpWhenTheClientCannotBeBuiltAfterTheGracePeriod(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		terminating time.Duration
+		released    bool
+	}{
+		{"inside the grace period it stays blocked", 2 * time.Minute, false},
+		{"after the grace period it is released", 11 * time.Minute, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := deletionEnvSince(t, platformv1alpha1.DeletionPolicyDelete, true, true, tc.terminating)
+			// The credential Secret is gone.
+			if err := e.c.Delete(context.Background(), authSecretObj()); err != nil {
+				t.Fatal(err)
+			}
+			e.api.On("DELETE", pVendor1, govResponse{Status: 204})
+			e.api.On("DELETE", pVendor2, govResponse{Status: 204})
+			res, err := e.reconcile("main")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n := e.api.Count("DELETE", pVendor1) + e.api.Count("DELETE", pVendor2); n != 0 {
+				t.Fatalf("vendors were deleted without a client: %v", methodPaths(e.api.Requests()))
+			}
+			if tc.released {
+				if res.RequeueAfter != 0 || !goneOrFinalizerless(t, e) {
+					t.Fatalf("expected the resource to be released: res=%+v", res)
+				}
+				return
+			}
+			if res.RequeueAfter == 0 || goneOrFinalizerless(t, e) {
+				t.Fatalf("expected the resource to stay blocked: res=%+v", res)
+			}
+		})
+	}
+}
+
+func TestDeletionPolicyDeleteGraceStillWaitsOnAFailingWorkspace(t *testing.T) {
+	// The client can be built but the workspace refuses the delete: that stays strict, however long it lasts.
+	e := deletionEnvSince(t, platformv1alpha1.DeletionPolicyDelete, true, true, time.Hour)
+	e.api.On("DELETE", pVendor1, govResponse{Status: 500})
+	res, err := e.reconcile("main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.RequeueAfter == 0 || goneOrFinalizerless(t, e) {
+		t.Fatalf("a failing workspace must keep the finalizer: res=%+v", res)
 	}
 }
