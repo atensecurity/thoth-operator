@@ -31,8 +31,9 @@ available but still beta: they are lightly exercised and may change.
 - **The export interval** is `intervalMinutes`, default 30 and never below 5 (a smaller value is raised to 5). The
   export runs when it is due, so a changed `destinationUrl` is first used at the next due time.
 - **Delete resources before deleting the namespace or uninstalling.** With `deletionPolicy: Delete`, a namespace
-  delete removes the credentials first; the resource is then released after 10 minutes and its vendors are left
-  in the workspace (see Added).
+  delete removes the credentials and the operator's own namespaced access first, so the resource stays
+  `Terminating` and the finalizer must be removed by hand (`kubectl patch thothtenant <name> -n <namespace>
+  --type=merge -p '{"metadata":{"finalizers":null}}'`); the vendors stay in the workspace.
 - **About 30 seconds with nothing reconciling** while the new pod waits for the old pod's leader-election lease.
 - **Rolling back below this version is not safe** while any resource uses `caBundleSecretRef` or holds changes in
   `status.pendingPolicyBundles`: an older operator ignores the CA and can publish the same bundle again.
@@ -44,9 +45,10 @@ available but still beta: they are lightly exercised and may change.
 - `spec.caBundleSecretRef`: a Secret holding a PEM CA bundle that is added to the system roots for the workspace
   API and for the export destination. TLS 1.2 is the minimum.
 - `spec.deletionPolicy`: `Retain` (the default) leaves the workspace unchanged on delete; `Delete` removes the MCP
-  vendors the operator applied, from the workspace they were applied to, and nothing else. A `Delete` resource
-  whose credentials are gone (as when a whole namespace is deleted) is released after 10 minutes and its vendors
-  are left in the workspace.
+  vendors the operator applied, from the workspace they were applied to, and nothing else. If its credentials
+  are gone (as when a whole namespace is deleted) the operator gives up on the vendors after 10 minutes and
+  leaves them in the workspace, but with the default namespaced role it can no longer patch the resource, so
+  the finalizer still has to be removed by hand.
 - A policy bundle publish that the workspace holds for approval (a `202 pending_approval` answer) is tracked in
   `status.pendingPolicyBundles` and polled until a signed-in org admin decides it; the resource shows
   `PolicyBundlePendingApproval` (or `PolicyBundleChangeRejected` / `PolicyBundleChangeFailed`) instead of

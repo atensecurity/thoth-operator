@@ -124,15 +124,17 @@ is released, or remove the finalizer by hand.
 resource at a different workspace first, or the vendor was recorded by an older operator version (which kept no
 workspace), it is left alone and a log line says so.
 
-`Delete` also needs the operator to reach the workspace with the resource's credentials. If you delete a whole
-namespace, the credential Secret and the operator's access to that namespace can be gone before the resource.
-The operator then cannot build its workspace client, so it keeps the resource `Terminating` (with
-`DeletionBlocked` when it can still write it) for a grace period of 10 minutes, then gives up: it releases the
-resource, logs that it did so, and **leaves the vendors in the workspace**, as `Retain` would. For a clean
-removal, delete the `ThothTenant` resources first (or set `spec.deletionPolicy: Retain` if you do not want
-anything removed). A workspace that is reachable but refuses a vendor delete is not given up on: the finalizer
-stays and the delete is retried. To release a stuck resource yourself, patch the finalizer away; the vendors then
-stay in the workspace:
+`Delete` also needs the operator to reach the workspace with the resource's credentials. **Delete the
+`ThothTenant` resources before you delete their namespace or uninstall the operator.** If you delete a whole
+namespace first, the credential Secret and the operator's own access to that namespace go with it. The
+operator then cannot build its workspace client; after 10 minutes it gives up on the vendors and tries to
+release the resource, leaving the vendors in the workspace, as `Retain` would. **With the default chart that
+release cannot complete:** the operator's role is namespaced, so it is deleted with the namespace and the operator
+can no longer patch the resource it is deleting. The resource stays `Terminating`, the namespace waits for it,
+and the operator logs that it cannot release it (once) and tries again every few minutes. Remove the
+finalizer yourself (below); the vendors stay in the workspace. (A cluster-wide role would let the release
+complete; it is a wider grant and has not been tested.) A workspace that is reachable but refuses a vendor
+delete is not given up on: the finalizer stays and the delete is retried. To release a stuck resource:
 
 ```bash
 kubectl patch thothtenant <name> -n <namespace> --type=merge -p '{"metadata":{"finalizers":null}}'

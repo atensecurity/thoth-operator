@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -1016,6 +1017,7 @@ func (r *ThothTenantReconciler) reconcileDelete(ctx context.Context, tenant *pla
 	if !controllerutil.ContainsFinalizer(tenant, platformv1alpha1.ThothTenantFinalizer) {
 		return ctrl.Result{}, nil
 	}
+	gaveUp := false
 	if tenant.Spec.DeletionPolicy == platformv1alpha1.DeletionPolicyDelete && len(tenant.Status.AppliedMCPVendors) > 0 {
 		blocked := func(reason string, err error) (ctrl.Result, error) {
 			base := tenant.DeepCopy()
@@ -1035,9 +1037,9 @@ func (r *ThothTenantReconciler) reconcileDelete(ctx context.Context, tenant *pla
 			if r.deleteGraceExpired(tenant) {
 				// The credentials or the operator's access are gone, as when a whole namespace is
 				// deleted. Waiting longer cannot help: release the resource and leave the vendors in
-				// the workspace, as Retain would, and say so in the log.
-				log.FromContext(ctx).Info("giving up removing vendors: the workspace client cannot be built; releasing the resource and leaving its vendors in the workspace",
-					"namespace", tenant.Namespace, "name", tenant.Name, "error", err.Error(), "vendors", len(tenant.Status.AppliedMCPVendors))
+				// the workspace, as Retain would. The log line is written once the release is done
+				// (below), because releasing needs the right to patch the resource.
+				gaveUp = true
 			} else {
 				return blocked("ClientUnavailable", err)
 			}
@@ -1048,10 +1050,27 @@ func (r *ThothTenantReconciler) reconcileDelete(ctx context.Context, tenant *pla
 	base := tenant.DeepCopy()
 	controllerutil.RemoveFinalizer(tenant, platformv1alpha1.ThothTenantFinalizer)
 	if err := r.Patch(ctx, tenant, client.MergeFrom(base)); err != nil {
+		if apierrors.IsForbidden(err) {
+			// With the namespaced role the operator's access goes with the namespace, so it can no
+			// longer patch the resource it is deleting. Say so once and look again later: the
+			// finalizer has to be removed by hand (see the README).
+			if _, seen := releaseForbiddenLogged.LoadOrStore(tenant.UID, struct{}{}); !seen {
+				log.FromContext(ctx).Info("cannot release the resource: the operator no longer has access to it; remove the finalizer by hand (kubectl patch thothtenant <name> -n <namespace> --type=merge -p '{\"metadata\":{\"finalizers\":null}}')",
+					"namespace", tenant.Namespace, "name", tenant.Name, "vendors", len(tenant.Status.AppliedMCPVendors))
+			}
+			return ctrl.Result{RequeueAfter: r.withJitter(5 * time.Minute)}, nil
+		}
 		return ctrl.Result{}, err
+	}
+	if gaveUp {
+		log.FromContext(ctx).Info("gave up removing vendors: the workspace client cannot be built; released the resource and left its vendors in the workspace",
+			"namespace", tenant.Namespace, "name", tenant.Name, "vendors", len(tenant.Status.AppliedMCPVendors))
 	}
 	return ctrl.Result{}, nil
 }
+
+// releaseForbiddenLogged remembers which terminating resources already logged that they cannot be released.
+var releaseForbiddenLogged sync.Map
 
 func (r *ThothTenantReconciler) secretValue(ctx context.Context, namespace string, ref platformv1alpha1.SecretKeyReference) (string, error) {
 	name := strings.TrimSpace(ref.Name)

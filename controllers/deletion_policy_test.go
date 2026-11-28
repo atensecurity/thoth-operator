@@ -2,11 +2,13 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	platformv1alpha1 "github.com/atensecurity/thoth-operator/api/v1alpha1"
@@ -274,5 +276,42 @@ func TestDeletionPolicyDeleteGraceStillWaitsOnAFailingWorkspace(t *testing.T) {
 	}
 	if res.RequeueAfter == 0 || goneOrFinalizerless(t, e) {
 		t.Fatalf("a failing workspace must keep the finalizer: res=%+v", res)
+	}
+}
+
+// forbiddenPatchClient answers a patch of a ThothTenant with 403, as when the operator's namespaced role
+// has been deleted along with its namespace.
+type forbiddenPatchClient struct{ client.Client }
+
+func (f forbiddenPatchClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	if _, ok := obj.(*platformv1alpha1.ThothTenant); ok {
+		return apierrors.NewForbidden(schema.GroupResource{Group: "platform.atensecurity.com", Resource: "thothtenants"}, obj.GetName(), errors.New("the namespaced role is gone"))
+	}
+	return f.Client.Patch(ctx, obj, patch, opts...)
+}
+
+// After the grace period the release needs the right to patch the resource. With the namespaced role that
+// right goes with the namespace, so the reconcile must not return an error on every retry (and log it
+// each time): it backs off and the finalizer is removed by hand.
+func TestDeletionPolicyDeleteReleaseThatIsForbiddenBacksOffWithoutAnError(t *testing.T) {
+	e := deletionEnvSince(t, platformv1alpha1.DeletionPolicyDelete, true, true, 11*time.Minute)
+	if err := e.c.Delete(context.Background(), authSecretObj()); err != nil {
+		t.Fatal(err)
+	}
+	e.r.Client = forbiddenPatchClient{Client: e.c}
+	for i := 0; i < 3; i++ {
+		res, err := e.reconcile("main")
+		if err != nil {
+			t.Fatalf("reconcile %d returned an error: %v", i+1, err)
+		}
+		if res.RequeueAfter < 5*time.Minute {
+			t.Fatalf("reconcile %d requeue = %v, want at least 5m", i+1, res.RequeueAfter)
+		}
+	}
+	if n := e.api.Count("DELETE", pVendor1) + e.api.Count("DELETE", pVendor2); n != 0 {
+		t.Fatalf("vendors were deleted without a client: %v", methodPaths(e.api.Requests()))
+	}
+	if goneOrFinalizerless(t, e) {
+		t.Fatal("the finalizer cannot have been removed when the patch is forbidden")
 	}
 }
