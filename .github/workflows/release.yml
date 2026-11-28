@@ -283,6 +283,28 @@ jobs:
           echo "cosign_public_key=${PUB_FILE}" >> "$GITHUB_OUTPUT"
           echo "signing_mode=key-pair" >> "$GITHUB_OUTPUT"
 
+      - name: Verify the image index, every child and the chart resolve anonymously
+        shell: bash
+        env:
+          IMAGE_REPOSITORY: ${{ steps.image.outputs.image_repository }}
+          IMAGE_DIGEST: ${{ steps.image.outputs.image_digest }}
+          CHART_REF: ${{ steps.chart.outputs.chart_ref }}
+          CHART_DIGEST: ${{ steps.chart.outputs.chart_digest }}
+          RELEASE_VERSION: ${{ steps.release_tag.outputs.release_version }}
+        run: |
+          set -euo pipefail
+          # Runs with an empty registry config, so a package that is still private, or an index
+          # whose child manifests are missing, fails the release instead of shipping.
+          for attempt in 1 2 3; do
+            if ./hack/verify-published.sh "${IMAGE_REPOSITORY}" "${RELEASE_VERSION}" "${IMAGE_DIGEST}" "${CHART_REF}" "${CHART_DIGEST}"; then
+              exit 0
+            fi
+            echo "::warning::anonymous verification failed (attempt ${attempt} of 3); the registry may still be propagating"
+            sleep 15
+          done
+          echo "::error::the published image or chart cannot be pulled anonymously; set the packages to Public and fix missing manifests before releasing"
+          exit 1
+
       - name: Build release notes from changelog
         id: notes
         shell: bash
