@@ -20,6 +20,11 @@ fields to the ThothTenant resource, so apply the new version's CRD first, then u
   kubectl apply -f thoth-operator/crds/
   helm upgrade {{ .Release.Name }} <chart reference> --version <new version> -n {{ .Release.Namespace }} --skip-crds
 Rolling back the chart does not roll back the CRD.
+After an upgrade from 0.1.x: a finalizer left by the older operator is removed at the first reconcile
+(the default is now Retain, which adds none). Policy bundles that were already applied are published
+once more at the first edit of the ThothTenant spec after the upgrade, then matched on their content
+and target; unrelated edits publish nothing. Changing spec.tenantId or apiBaseURL publishes to the new
+workspace and removes nothing from the old one.
 
 MOVING FROM AN EARLIER OPERATOR (0.1.x): this operator refuses a plain http:// apiBaseURL unless the
 host is localhost, 127.0.0.1 or ::1. A ThothTenant that used http:// to any other host stops
@@ -29,16 +34,36 @@ Secret in the ThothTenant's namespace and name it in spec.caBundleSecretRef (key
 During an upgrade the new pod waits for the old pod's leader lease to expire, so expect about 30
 seconds with nothing reconciling.
 
+DECISION METADATA EXPORT: on a workspace other than the shared Aten one, the export is skipped unless
+decisionMetadataExport.destinationUrl is set (the status says so). The destination must be https
+(plain http only for localhost), is trusted through spec.caBundleSecretRef, ignores HTTP(S)_PROXY and
+refuses link-local and metadata addresses. A failing export shows as the ExportDegraded condition,
+not as NotReady. intervalMinutes is raised to 5 if smaller, and a changed destination is first used
+at the next due time.
+
 ROLLING BACK: do not roll the operator back to an older version while any ThothTenant uses
 spec.caBundleSecretRef or has held policy bundle changes in status.pendingPolicyBundles. An older
 operator ignores the CA bundle (the tenant fails its next TLS call) and does not know about held
 changes (it can publish the same bundle again and report it as applied). Delete or edit those
 ThothTenants first.
 
-BEFORE YOU UNINSTALL: delete your ThothTenant resources first.
+WHAT DELETING A ThothTenant DOES: by default (spec.deletionPolicy: Retain) the operator adds no finalizer
+and deleting a ThothTenant changes nothing in the Thoth workspace. With deletionPolicy: Delete the
+operator adds a finalizer and, on deletion, removes the MCP vendors it recorded in
+status.appliedMcpVendors. It never deletes settings, policy bundles, pack assignments or MDM
+configuration. It needs the credential Secret to exist at that moment, so deletionPolicy: Delete can
+leave vendors behind in the workspace if the Secret or the operator's own access is gone first (for
+example when you delete the whole namespace or uninstall the chart first). In that case the resource
+stays Terminating for 10 minutes from its deletion timestamp (condition DeletionBlocked, when the
+operator can still write it), then the operator releases it, leaves the vendors in the workspace like
+Retain, and logs that it gave up. A workspace that is reachable but refuses a vendor delete is not
+given up on: the finalizer stays and the delete is retried. To release a stuck resource yourself:
+  kubectl patch thothtenant <name> -n <namespace> --type=merge -p '{"metadata":{"finalizers":null}}'
+
+BEFORE YOU UNINSTALL OR DELETE A NAMESPACE: delete your ThothTenant resources first.
   kubectl get thothtenants -A
   kubectl delete thothtenants -A --all
-Each ThothTenant carries a finalizer that only this operator removes. If you uninstall first, a
-later delete of a ThothTenant waits forever. Deleting a ThothTenant changes nothing in the Thoth
-workspace. Helm never removes the CRD; to remove it after the resources are gone:
+A ThothTenant that has a finalizer (deletionPolicy: Delete, or one created by an operator before 0.2.0)
+only has it removed by this operator. If you uninstall first, a later delete of such a resource waits
+until you patch the finalizer away. Helm never removes the CRD; to remove it after the resources are gone:
   kubectl delete crd thothtenants.platform.atensecurity.com
