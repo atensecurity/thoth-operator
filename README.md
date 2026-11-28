@@ -77,8 +77,10 @@ An entry also records the workspace it was published to (`targetHash`, from the 
 normalised API base URL). If `spec.tenantId`, `spec.apiBaseURL` or `spec.apexDomain` changes so the
 resource points at another workspace, the bundles are published there, and a held change for the old
 workspace is dropped. Entries recorded by an older operator version have no `targetHash` and do not
-match, so each bundle is published once more after the upgrade (publishing is create-only and safe),
-and matched from then on.
+match, so the first time you edit the resource after the upgrade (the operator only looks at bundles when the
+resource's generation changes) each applied bundle is published once more (publishing is create-only and
+safe), and matched from then on. Only the latest target is remembered, so pointing the resource back and
+forth between two workspaces publishes the bundles to the one you point at each time.
 
 ### Held policy bundle changes
 
@@ -122,6 +124,10 @@ is released, or remove the finalizer by hand.
 resource at a different workspace first, or the vendor was recorded by an older operator version (which kept no
 workspace), it is left alone and a log line says so.
 
+`Delete` also needs the operator to reach the workspace with the resource's credentials. If you delete a whole
+namespace, the credential Secret can be removed before the resource, and the resource then stays in
+`Terminating` with `DeletionBlocked` set. Remove the finalizer by hand in that case, or use `Retain`.
+
 ## Decision Metadata Export
 
 `decisionMetadataExport` is designed for model-training pipelines without leaking raw user/tool content:
@@ -129,11 +135,30 @@ workspace), it is left alone and a log line says so.
 - Raw content and tool arguments are not exported.
 - Sensitive identities are HMAC-SHA256 hashed per tenant.
 - Export includes decision context (policy IDs, reason codes, action class, trace IDs, parameter keys).
-- By default, payload is delivered to the internal GovAPI collector:
+- On the shared Thoth workspace (`api.atensecurity.com`, the default for a 32-character workspace id),
+  with no `destinationUrl`, the payload is delivered to the internal GovAPI collector:
   `POST /:tenant-id/thoth/governance/moses/training/decision-metadata/collect`.
-- If `decisionMetadataExport.destinationUrl` is set, payload is delivered to that external endpoint instead.
+- On any other workspace (dedicated or customer-hosted) the collector default does not apply. With no
+  `destinationUrl` the export is skipped: nothing is read or sent, `Ready` is not failed, and
+  `status.lastDecisionMetadataExportStatus` reads
+  `skipped: this workspace needs decisionMetadataExport.destinationUrl`.
+- If `decisionMetadataExport.destinationUrl` is set, the payload is delivered to that endpoint instead.
+  The URL must use `https://` (plain `http://` only for localhost, 127.0.0.1 or ::1) and carry no
+  credentials. The operator follows no redirects, reads at most 1 MiB of the response, times the
+  request out after 30 seconds, and sends the bearer token to that URL only.
 
 Use `decisionMetadataExport.authTokenSecretRef` when your external collector requires bearer auth.
+
+The destination must be `https://` without credentials (plain `http://` only for loopback), is is not followed
+through redirects, ignores the `HTTP_PROXY`/`HTTPS_PROXY` environment (a proxy would hide the real address from the
+check, so allow the egress directly or run the collector in the cluster), and is refused when it resolves to a
+link-local or unspecified address or to a known metadata or host-service address (`169.254.169.254`,
+`fd00:ec2::254`, `100.100.100.200`, `168.63.129.16`)., and is refused when it resolves to a link-local or unspecified address (cloud metadata
+services live there). Other private and in-cluster addresses are allowed because a customer's collector may
+run there; restrict the operator's egress with a NetworkPolicy. The status says only that the destination did
+not accept the export; the HTTP status goes to the operator log. A failing export does not make the resource NotReady and does not stop the rest of the reconcile: it sets the `ExportDegraded` condition and `status.lastDecisionMetadataExportStatus`, and is tried again at the next requeue. `authTokenSecretRef` may name any Secret in
+the resource's namespace, so anyone who can create a ThothTenant there can send that Secret's value to the
+destination they choose: limit who can create the resource.
 
 ## Base URL rules
 
@@ -165,6 +190,8 @@ The PEM bundle is added to the system roots for calls to the workspace API; TLS 
 A missing Secret or a bundle without a valid PEM certificate makes the tenant NotReady with reason
 `CABundleError`, and no call is made to the API. The operator also refuses a plain `http://` `apiBaseURL`
 unless the host is `localhost`, `127.0.0.1` or `::1`.
+
+The same bundle also trusts the `decisionMetadataExport.destinationUrl` when that is served by the private CA.
 
 ## Security Notes
 

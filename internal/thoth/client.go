@@ -242,6 +242,27 @@ func (c *Client) EndpointURL() string {
 	return c.baseURL
 }
 
+// IsSharedWorkspace reports whether this client talks to the shared Thoth
+// runtime (api.atensecurity.com, the default for a 32-hex workspace id).
+// Dedicated and customer-hosted workspaces are not shared.
+func (c *Client) IsSharedWorkspace() bool {
+	u, err := url.Parse(c.baseURL)
+	if err != nil {
+		return false
+	}
+	shared, err := url.Parse(sharedAPIBaseURL)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Hostname(), shared.Hostname())
+}
+
+// IsLoopbackURL reports whether rawURL's host is localhost or a loopback IP.
+func IsLoopbackURL(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	return err == nil && isLoopbackHost(u.Hostname())
+}
+
 // Target fingerprints the workspace this client talks to: its tenant id and
 // normalised API base URL (lower-case host, no trailing slash). Two clients
 // with the same target publish to the same place.

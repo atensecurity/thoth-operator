@@ -4,15 +4,20 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
+	"syscall"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -239,16 +244,33 @@ func (r *ThothTenantReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if tenant.Spec.DecisionMetadataExport != nil && tenant.Spec.DecisionMetadataExport.Enabled {
 		exportDue := decisionMetadataExportDue(tenant.Spec.DecisionMetadataExport, tenant.Status.LastDecisionMetadataExportAt)
 		if exportDue {
-			recordCount, approvalCount, exportErr := r.exportDecisionMetadata(ctx, &tenant, thothClient)
+			recordCount, approvalCount, skipped, exportErr := r.exportDecisionMetadata(ctx, &tenant, thothClient)
 			if exportErr != nil {
+				// The export is optional telemetry: a failing destination must not
+				// stop the rest of the reconcile or mark the whole tenant NotReady.
+				// It shows as its own condition and in the export status, and is
+				// tried again at the next requeue.
+				logger.Error(exportErr, "decision metadata export failed")
 				tenant.Status.LastDecisionMetadataExportStatus = "error: " + exportErr.Error()
-				return r.failResult(ctx, &tenant, "DecisionMetadataExportError", exportErr.Error(), exportErr)
+				apimeta.SetStatusCondition(&tenant.Status.Conditions, metav1.Condition{
+					Type:               conditionExportDegraded,
+					Status:             metav1.ConditionTrue,
+					Reason:             "DecisionMetadataExportError",
+					Message:            exportErr.Error(),
+					ObservedGeneration: tenant.Generation,
+				})
+			} else {
+				apimeta.RemoveStatusCondition(&tenant.Status.Conditions, conditionExportDegraded)
+				if skipped {
+					tenant.Status.LastDecisionMetadataExportStatus = decisionMetadataExportSkippedStatus
+				} else {
+					now := metav1.Now()
+					tenant.Status.LastDecisionMetadataExportAt = &now
+					tenant.Status.LastDecisionMetadataRecordCount = recordCount
+					tenant.Status.LastDecisionMetadataApprovalCount = approvalCount
+					tenant.Status.LastDecisionMetadataExportStatus = "delivered"
+				}
 			}
-			now := metav1.Now()
-			tenant.Status.LastDecisionMetadataExportAt = &now
-			tenant.Status.LastDecisionMetadataRecordCount = recordCount
-			tenant.Status.LastDecisionMetadataApprovalCount = approvalCount
-			tenant.Status.LastDecisionMetadataExportStatus = "delivered"
 		}
 	}
 
@@ -773,14 +795,27 @@ func (r *ThothTenantReconciler) patchBundleProgress(
 	return nil
 }
 
+// sharedWorkspaceCheck reports whether client talks to the shared Thoth
+// workspace. It is a variable so tests can stand in for the shared host.
+const decisionMetadataExportSkippedStatus = "skipped: this workspace needs decisionMetadataExport.destinationUrl"
+
+var sharedWorkspaceCheck = func(c *thoth.Client) bool { return c.IsSharedWorkspace() }
+
 func (r *ThothTenantReconciler) exportDecisionMetadata(
 	ctx context.Context,
 	tenant *platformv1alpha1.ThothTenant,
 	thothClient *thoth.Client,
-) (int64, int64, error) {
+) (int64, int64, bool, error) {
 	spec := tenant.Spec.DecisionMetadataExport
 	if spec == nil {
-		return 0, 0, nil
+		return 0, 0, false, nil
+	}
+
+	destinationURL := strings.TrimSpace(spec.DestinationURL)
+	if destinationURL == "" && !sharedWorkspaceCheck(thothClient) {
+		// The built-in collector is the shared Thoth workspace's. A dedicated or
+		// customer-hosted workspace sends nothing unless a destination is named.
+		return 0, 0, true, nil
 	}
 
 	limit := decisionMetadataExportBatchLimit(spec)
@@ -792,51 +827,97 @@ func (r *ThothTenantReconciler) exportDecisionMetadata(
 
 	payload, err := thothClient.ExportDecisionMetadata(ctx, from, to, limit)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, false, err
 	}
 
 	recordCount := int64(floatFromAny(payload["record_count"]))
 	approvalCount := int64(floatFromAny(payload["approval_count"]))
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return 0, 0, fmt.Errorf("marshal decision metadata export payload: %w", err)
+		return 0, 0, false, fmt.Errorf("marshal decision metadata export payload: %w", err)
 	}
 
-	destinationURL := strings.TrimSpace(spec.DestinationURL)
 	if destinationURL == "" {
 		if _, err := thothClient.CollectDecisionMetadata(ctx, payload); err != nil {
-			return 0, 0, fmt.Errorf("collect decision metadata: %w", err)
+			return 0, 0, false, fmt.Errorf("collect decision metadata: %w", err)
 		}
-		return recordCount, approvalCount, nil
+		return recordCount, approvalCount, false, nil
 	}
 
+	if err := validateExportDestination(destinationURL); err != nil {
+		return 0, 0, false, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, destinationURL, bytes.NewReader(body))
 	if err != nil {
-		return 0, 0, fmt.Errorf("build destination request: %w", err)
+		return 0, 0, false, fmt.Errorf("build destination request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Aten-Source", "thoth-operator")
 	req.Header.Set("X-Aten-Tenant-ID", tenant.Spec.TenantID)
 
+	// The bearer token goes to the destination only: redirects are not followed
+	// (below), so it cannot be forwarded to another host.
 	if spec.AuthTokenSecretRef != nil {
 		token, tokenErr := r.secretValue(ctx, tenant.Namespace, *spec.AuthTokenSecretRef)
 		if tokenErr != nil {
-			return 0, 0, fmt.Errorf("resolve decisionMetadataExport.authTokenSecretRef: %w", tokenErr)
+			return 0, 0, false, fmt.Errorf("resolve decisionMetadataExport.authTokenSecretRef: %w", tokenErr)
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
+	// The same CA bundle that the workspace API uses also trusts the destination.
+	caPEM, caErr := r.caBundlePEM(ctx, tenant)
+	if caErr != nil {
+		return 0, 0, false, caErr
+	}
+	httpClient := &http.Client{
+		Timeout:   exportDestinationTimeout,
+		Transport: exportTransport(caPEM),
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := httpClient.Do(req)
 	if err != nil {
-		return 0, 0, fmt.Errorf("ship decision metadata export: %w", err)
+		return 0, 0, false, fmt.Errorf("ship decision metadata export: %w", err)
 	}
 	defer resp.Body.Close()
+	// Read a bounded amount so the connection can be reused, never the whole body.
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxExportResponseBytes))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return 0, 0, fmt.Errorf("destination returned status %d", resp.StatusCode)
+		// The status goes to the log, not to the resource: the resource author
+		// could otherwise use it to probe what an address answers.
+		log.FromContext(ctx).Info("decision metadata destination did not accept the export", "status", resp.StatusCode)
+		return 0, 0, false, errors.New("the destination did not accept the export (see the operator log)")
 	}
 
-	return recordCount, approvalCount, nil
+	return recordCount, approvalCount, false, nil
+}
+
+const (
+	exportDestinationTimeout = 30 * time.Second
+	maxExportResponseBytes   = 1 << 20
+)
+
+// validateExportDestination requires https (plain http only for a loopback
+// host, as for the workspace API) and no credentials in the URL.
+func validateExportDestination(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("decisionMetadataExport.destinationUrl %q is not a valid URL", raw)
+	}
+	if u.User != nil {
+		return fmt.Errorf("decisionMetadataExport.destinationUrl must not contain credentials (user:password@host)")
+	}
+	switch u.Scheme {
+	case "https":
+		return nil
+	case "http":
+		if thoth.IsLoopbackURL(raw) {
+			return nil
+		}
+	}
+	return fmt.Errorf("decisionMetadataExport.destinationUrl must use https (plain http is only allowed for localhost, 127.0.0.1 or ::1)")
 }
 
 func decisionMetadataExportInterval(spec *platformv1alpha1.DecisionMetadataExportSpec) time.Duration {
@@ -912,7 +993,10 @@ func (r *ThothTenantReconciler) newThothClient(ctx context.Context, tenant *plat
 	return c, "", nil
 }
 
-const conditionDeletionBlocked = "DeletionBlocked"
+const (
+	conditionDeletionBlocked = "DeletionBlocked"
+	conditionExportDegraded  = "ExportDegraded"
+)
 
 // reconcileDelete releases the resource. Under Retain (or no policy) it only
 // drops the finalizer and touches nothing remote. Under Delete it first removes
@@ -1884,4 +1968,60 @@ func sameJSON(a, b map[string]any) bool {
 	ja, errA := json.Marshal(a)
 	jb, errB := json.Marshal(b)
 	return errA == nil && errB == nil && string(ja) == string(jb)
+}
+
+// exportTransport is the transport for the export destination. It ignores the
+// HTTP(S)_PROXY environment: with a proxy, the dial guard below would see the
+// proxy's address instead of the destination's, and the address check could be
+// bypassed. The destination is reached directly; allow that egress, or run the
+// collector in the cluster.
+func exportTransport(caPEM []byte) *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	if len(caPEM) > 0 {
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		pool.AppendCertsFromPEM(caPEM)
+		tlsCfg.RootCAs = pool
+	}
+	transport.TLSClientConfig = tlsCfg
+	transport.DialContext = (&net.Dialer{Timeout: 10 * time.Second, Control: exportDialControl}).DialContext
+	return transport
+}
+
+// blockedExportAddresses are metadata and platform-internal services that are
+// not link-local: AWS IPv6 instance metadata, the Alibaba Cloud metadata
+// service and the Azure host (wire server) address.
+var blockedExportAddresses = []net.IP{
+	net.ParseIP("fd00:ec2::254"),
+	net.ParseIP("100.100.100.200"),
+	net.ParseIP("168.63.129.16"),
+}
+
+// exportDialControl refuses a connection to a link-local or unspecified address
+// (cloud metadata services live on 169.254.169.254). It runs on the address the
+// connection is really made to, so it also covers a host name that resolves
+// there. Private and in-cluster addresses stay allowed: a customer's collector
+// may live there; restrict those with a NetworkPolicy.
+func exportDialControl(network, address string, _ syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return nil
+	}
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+		return fmt.Errorf("refusing to connect to %s: link-local and unspecified addresses are not allowed for the export destination", ip)
+	}
+	for _, blocked := range blockedExportAddresses {
+		if ip.Equal(blocked) {
+			return fmt.Errorf("refusing to connect to %s: a cloud metadata or host service address is not allowed for the export destination", ip)
+		}
+	}
+	return nil
 }
