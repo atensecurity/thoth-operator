@@ -10,6 +10,20 @@ const (
 	ThothTenantFinalizer = "platform.atensecurity.com/finalizer"
 )
 
+// DeletionPolicy says what the operator does when a ThothTenant is deleted.
+// +kubebuilder:validation:Enum=Retain;Delete
+type DeletionPolicy string
+
+const (
+	// DeletionPolicyRetain (the default) adds no finalizer and leaves the
+	// workspace as it is when the resource is deleted.
+	DeletionPolicyRetain DeletionPolicy = "Retain"
+	// DeletionPolicyDelete removes the MCP vendors the operator recorded in
+	// status.appliedMcpVendors before the resource goes. It never deletes
+	// settings, policy bundles, pack assignments or MDM configuration.
+	DeletionPolicyDelete DeletionPolicy = "Delete"
+)
+
 type SecretKeyReference struct {
 	Name string `json:"name"`
 	Key  string `json:"key"`
@@ -145,6 +159,9 @@ type ThothTenantSpec struct {
 	APIBaseURL    string             `json:"apiBaseURL,omitempty"`
 	AuthMode      string             `json:"authMode,omitempty"`
 	AuthSecretRef SecretKeyReference `json:"authSecretRef"`
+	// DeletionPolicy is Retain (the default) or Delete; see the README.
+	// +kubebuilder:default=Retain
+	DeletionPolicy DeletionPolicy `json:"deletionPolicy,omitempty"`
 	// CABundleSecretRef points at a PEM CA bundle in a Secret in the same
 	// namespace. It is added to the system roots for calls to the workspace API.
 	CABundleSecretRef               *CABundleSecretReference             `json:"caBundleSecretRef,omitempty"`
@@ -201,6 +218,9 @@ type PendingPolicyBundleStatus struct {
 }
 
 type AppliedMCPVendorStatus struct {
+	// TargetHash fingerprints the workspace the vendor was applied to. A vendor
+	// is removed on delete only from that same workspace.
+	TargetHash   string      `json:"targetHash,omitempty"`
 	VendorID     string      `json:"vendorId,omitempty"`
 	DisplayName  string      `json:"displayName,omitempty"`
 	Approved     bool        `json:"approved,omitempty"`

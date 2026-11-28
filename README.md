@@ -95,6 +95,33 @@ tracking the same change. If the bundle's own content changes while a change is 
 publishes the new content as a new change; the old held change stays live on the workspace until it
 expires or a person decides it, because there is no call to cancel it.
 
+## Deleting a ThothTenant
+
+`spec.deletionPolicy` decides what deleting the resource does. It is `Retain` or `Delete`, and defaults
+to `Retain`.
+
+- `Retain` (default): the operator adds no finalizer, and deleting the resource changes nothing in the
+  workspace. A finalizer left by an older operator version is removed at the next reconcile, so
+  upgraded installs no longer hang on delete.
+- `Delete`: the operator adds a finalizer. On deletion it removes the MCP vendors it recorded in
+  `status.appliedMcpVendors`, then releases the resource. If a call fails it keeps the finalizer, sets
+  the `DeletionBlocked` condition with the reason, and retries about every 30 seconds. Switching a live
+  resource back to `Retain` removes the finalizer.
+
+Neither policy deletes settings, policy bundles, pack assignments or MDM configuration. Deleting a
+policy bundle needs a person's approval, and a resource delete must never wait on one; remove those in
+the workspace if you want them gone.
+
+With `Delete`, delete your `ThothTenant` resources before you uninstall the chart. Once the operator is
+gone nothing removes the finalizer, and the resource stays in `Terminating` until you release it: edits to a
+resource that is already terminating are still accepted, so set `spec.deletionPolicy: Retain` and the finalizer
+is released, or remove the finalizer by hand.
+
+`Delete` removes the vendors the operator recorded, which includes every vendor it created or updated from
+`spec.mcpVendorRegistry`. A vendor is removed only from the workspace it was applied to: if you point the
+resource at a different workspace first, or the vendor was recorded by an older operator version (which kept no
+workspace), it is left alone and a log line says so.
+
 ## Decision Metadata Export
 
 `decisionMetadataExport` is designed for model-training pipelines without leaking raw user/tool content:

@@ -215,10 +215,12 @@ func methodPaths(reqs []recordedRequest) []string {
 	return out
 }
 
-// (a) first reconcile adds the finalizer.
+// (a) first reconcile adds the finalizer under deletionPolicy Delete (the
+// default Retain adds none; see deletion_policy_test.go).
 func TestReconcileAddsFinalizerOnFirstPass(t *testing.T) {
 	e := newReconcileEnv(t, authSecretObj())
 	tn := tenantObj("main", e.api.URL)
+	tn.Spec.DeletionPolicy = platformv1alpha1.DeletionPolicyDelete
 	if err := e.c.Create(context.Background(), tn); err != nil {
 		t.Fatal(err)
 	}

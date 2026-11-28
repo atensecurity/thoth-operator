@@ -82,46 +82,26 @@ func (r *ThothTenantReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return r.reconcileDelete(ctx, &tenant)
 	}
 
-	if !controllerutil.ContainsFinalizer(&tenant, platformv1alpha1.ThothTenantFinalizer) {
+	// The finalizer follows spec.deletionPolicy: Delete holds it so recorded
+	// vendors can be removed; Retain (the default) holds none, and drops one
+	// left by an older operator version.
+	wantFinalizer := tenant.Spec.DeletionPolicy == platformv1alpha1.DeletionPolicyDelete
+	if has := controllerutil.ContainsFinalizer(&tenant, platformv1alpha1.ThothTenantFinalizer); has != wantFinalizer {
 		base := tenant.DeepCopy()
-		controllerutil.AddFinalizer(&tenant, platformv1alpha1.ThothTenantFinalizer)
+		if wantFinalizer {
+			controllerutil.AddFinalizer(&tenant, platformv1alpha1.ThothTenantFinalizer)
+		} else {
+			controllerutil.RemoveFinalizer(&tenant, platformv1alpha1.ThothTenantFinalizer)
+		}
 		if err := r.Patch(ctx, &tenant, client.MergeFrom(base)); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
 
-	authToken, err := r.secretValue(ctx, tenant.Namespace, tenant.Spec.AuthSecretRef)
+	thothClient, reason, err := r.newThothClient(ctx, &tenant)
 	if err != nil {
-		logger.Error(err, "failed to resolve auth secret")
-		r.setNotReadyStatus(ctx, &tenant, "AuthSecretError", err.Error())
-		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
-	}
-
-	caBundle, err := r.caBundlePEM(ctx, &tenant)
-	if err != nil {
-		logger.Error(err, "failed to resolve CA bundle")
-		r.setNotReadyStatus(ctx, &tenant, "CABundleError", err.Error())
-		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
-	}
-
-	operatorVersion := strings.TrimSpace(os.Getenv("OPERATOR_VERSION"))
-	if operatorVersion == "" {
-		operatorVersion = "dev"
-	}
-	thothClient, err := thoth.NewClient(thoth.ClientOptions{
-		TenantID:           tenant.Spec.TenantID,
-		ApexDomain:         tenant.Spec.ApexDomain,
-		APIBaseURL:         tenant.Spec.APIBaseURL,
-		AuthToken:          authToken,
-		AuthMode:           tenant.Spec.AuthMode,
-		CABundlePEM:        caBundle,
-		UserAgent:          fmt.Sprintf("thoth-operator/%s", operatorVersion),
-		ProvisionedVia:     "kubernetes_operator",
-		Provisioner:        "thoth-operator",
-		ProvisionerVersion: operatorVersion,
-	})
-	if err != nil {
-		r.setNotReadyStatus(ctx, &tenant, "ClientConfigError", err.Error())
+		logger.Error(err, "failed to build the workspace client", "reason", reason)
+		r.setNotReadyStatus(ctx, &tenant, reason, err.Error())
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 
@@ -137,6 +117,9 @@ func (r *ThothTenantReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			appliedVendors, mcpErr := r.reconcileMCPVendorRegistry(ctx, &tenant, thothClient)
 			if mcpErr != nil {
 				return r.failResult(ctx, &tenant, "MCPVendorRegistryError", mcpErr.Error(), mcpErr)
+			}
+			for i := range appliedVendors {
+				appliedVendors[i].TargetHash = thothClient.Target()
 			}
 			tenant.Status.AppliedMCPVendors = appliedVendors
 		} else if len(tenant.Status.AppliedMCPVendors) > 0 {
@@ -896,9 +879,72 @@ func decisionMetadataExportDue(spec *platformv1alpha1.DecisionMetadataExportSpec
 	return time.Since(last.Time) >= decisionMetadataExportInterval(spec)
 }
 
+// newThothClient builds the workspace client for tenant. On failure it
+// returns the Ready condition reason that describes the cause.
+func (r *ThothTenantReconciler) newThothClient(ctx context.Context, tenant *platformv1alpha1.ThothTenant) (*thoth.Client, string, error) {
+	authToken, err := r.secretValue(ctx, tenant.Namespace, tenant.Spec.AuthSecretRef)
+	if err != nil {
+		return nil, "AuthSecretError", err
+	}
+	caBundle, err := r.caBundlePEM(ctx, tenant)
+	if err != nil {
+		return nil, "CABundleError", err
+	}
+	operatorVersion := strings.TrimSpace(os.Getenv("OPERATOR_VERSION"))
+	if operatorVersion == "" {
+		operatorVersion = "dev"
+	}
+	c, err := thoth.NewClient(thoth.ClientOptions{
+		TenantID:           tenant.Spec.TenantID,
+		ApexDomain:         tenant.Spec.ApexDomain,
+		APIBaseURL:         tenant.Spec.APIBaseURL,
+		AuthToken:          authToken,
+		AuthMode:           tenant.Spec.AuthMode,
+		CABundlePEM:        caBundle,
+		UserAgent:          fmt.Sprintf("thoth-operator/%s", operatorVersion),
+		ProvisionedVia:     "kubernetes_operator",
+		Provisioner:        "thoth-operator",
+		ProvisionerVersion: operatorVersion,
+	})
+	if err != nil {
+		return nil, "ClientConfigError", err
+	}
+	return c, "", nil
+}
+
+const conditionDeletionBlocked = "DeletionBlocked"
+
+// reconcileDelete releases the resource. Under Retain (or no policy) it only
+// drops the finalizer and touches nothing remote. Under Delete it first removes
+// the MCP vendors recorded in status, and keeps the finalizer, reports
+// DeletionBlocked and retries if that fails. It never deletes settings, policy
+// bundles, pack assignments or MDM configuration: a policy bundle delete needs
+// a person's approval, and a resource delete must not wait on one.
 func (r *ThothTenantReconciler) reconcileDelete(ctx context.Context, tenant *platformv1alpha1.ThothTenant) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(tenant, platformv1alpha1.ThothTenantFinalizer) {
 		return ctrl.Result{}, nil
+	}
+	if tenant.Spec.DeletionPolicy == platformv1alpha1.DeletionPolicyDelete && len(tenant.Status.AppliedMCPVendors) > 0 {
+		blocked := func(reason string, err error) (ctrl.Result, error) {
+			base := tenant.DeepCopy()
+			setCondition(&tenant.Status.Conditions, metav1.Condition{
+				Type:               conditionDeletionBlocked,
+				Status:             metav1.ConditionTrue,
+				Reason:             reason,
+				Message:            err.Error(),
+				ObservedGeneration: tenant.Generation,
+				LastTransitionTime: metav1.Now(),
+			})
+			_ = r.Status().Patch(ctx, tenant, client.MergeFrom(base))
+			return ctrl.Result{RequeueAfter: r.withJitter(30 * time.Second)}, nil
+		}
+		thothClient, _, err := r.newThothClient(ctx, tenant)
+		if err != nil {
+			return blocked("ClientUnavailable", err)
+		}
+		if err := r.deleteAppliedMCPVendors(ctx, thothClient, tenant.Status.AppliedMCPVendors); err != nil {
+			return blocked("VendorDeleteFailed", err)
+		}
 	}
 	base := tenant.DeepCopy()
 	controllerutil.RemoveFinalizer(tenant, platformv1alpha1.ThothTenantFinalizer)
@@ -1036,9 +1082,19 @@ func (r *ThothTenantReconciler) deleteAppliedMCPVendors(
 	thothClient *thoth.Client,
 	applied []platformv1alpha1.AppliedMCPVendorStatus,
 ) error {
+	target := thothClient.Target()
 	for _, vendor := range applied {
 		vendorID := strings.TrimSpace(vendor.VendorID)
 		if vendorID == "" {
+			continue
+		}
+		// A vendor is removed only from the workspace it was applied to. An entry
+		// for another workspace (the resource was pointed elsewhere) or one
+		// recorded by an older version, which stored no workspace, is left alone:
+		// removing by id here could delete a same-named vendor this operator never
+		// created.
+		if vendor.TargetHash == "" || vendor.TargetHash != target {
+			log.FromContext(ctx).Info("not removing a vendor recorded for another or an unknown workspace", "vendorId", vendorID)
 			continue
 		}
 		if err := thothClient.DeleteMCPVendor(ctx, vendorID); err != nil && !thoth.IsNotFound(err) {

@@ -62,6 +62,15 @@ spec:
                       type: string
                     key:
                       type: string
+                deletionPolicy:
+                  type: string
+                  enum:
+                    - Retain
+                    - Delete
+                  default: Retain
+                  description: >-
+                    What happens when the resource is deleted. Retain (the default) adds no finalizer and leaves the workspace unchanged.
+                    Delete removes the MCP vendors recorded in status.appliedMcpVendors first; it never deletes settings, policy bundles, pack assignments or MDM configuration.
                 caBundleSecretRef:
                   type: object
                   description: PEM CA bundle in a Secret in the same namespace, added to the system roots for calls to the workspace API.
@@ -422,6 +431,9 @@ spec:
                   items:
                     type: object
                     properties:
+                      targetHash:
+                        type: string
+                        description: Fingerprint of the workspace the vendor was applied to; a vendor is removed on delete only from that workspace.
                       vendorId:
                         type: string
                       displayName:
