@@ -124,14 +124,22 @@ is released, or remove the finalizer by hand.
 resource at a different workspace first, or the vendor was recorded by an older operator version (which kept no
 workspace), it is left alone and a log line says so.
 
-`Delete` also needs the operator to reach the workspace with the resource's credentials. If you delete a whole
-namespace, the credential Secret can be removed before the resource, and the resource then stays in
-`Terminating` with `DeletionBlocked` set. Remove the finalizer by hand in that case, or use `Retain`.
+`Delete` also needs the operator to reach the workspace with the resource's credentials. **It is not safe to
+delete a whole namespace that holds a `Delete` resource:** the credential Secret and the operator's access to
+that namespace can be gone before the resource, the vendors are not removed, and the resource stays in
+`Terminating` (the operator may not even be able to write a `DeletionBlocked` condition). Delete the
+`ThothTenant` resources first, or set `spec.deletionPolicy: Retain` before deleting the namespace. To recover a
+stuck resource, release the finalizer; the vendors then stay in the workspace:
+
+```bash
+kubectl patch thothtenant <name> -n <namespace> --type=merge -p '{"metadata":{"finalizers":null}}'
+```
 
 ## Decision Metadata Export
 
 `decisionMetadataExport` is designed for model-training pipelines without leaking raw user/tool content:
 
+- The export runs every `intervalMinutes` (default 30, minimum 5: a smaller value is raised to 5). It runs when it is due, so changing `destinationUrl` does not trigger an export by itself; the new destination is first used at the next due time.
 - Raw content and tool arguments are not exported.
 - Sensitive identities are HMAC-SHA256 hashed per tenant.
 - Export includes decision context (policy IDs, reason codes, action class, trace IDs, parameter keys).
