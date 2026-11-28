@@ -14,6 +14,13 @@ Check it is ready and holds its leader lease:
 The operator reads the token Secret named by each ThothTenant's spec.authSecretRef, in that
 ThothTenant's own namespace. It never writes Secrets.
 
+BEFORE YOU UPGRADE: Helm installs the CRD once and never updates it. A new operator version can add
+fields to the ThothTenant resource, so apply the new version's CRD first, then upgrade:
+  helm pull <chart reference> --version <new version> --untar
+  kubectl apply -f thoth-operator/crds/
+  helm upgrade {{ .Release.Name }} <chart reference> --version <new version> -n {{ .Release.Namespace }} --skip-crds
+Rolling back the chart does not roll back the CRD.
+
 BEFORE YOU UNINSTALL: delete your ThothTenant resources first.
   kubectl get thothtenants -A
   kubectl delete thothtenants -A --all

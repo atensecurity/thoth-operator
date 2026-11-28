@@ -48,7 +48,7 @@ probes:
     periodSeconds: 20
   readiness:
     initialDelaySeconds: 5
-    periodSeconds: 10
+    periodSeconds: 5
 
 nodeSelector: {}
 tolerations: []
