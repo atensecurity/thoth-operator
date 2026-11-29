@@ -60,7 +60,10 @@ tries to release the resource, leaving the vendors in the workspace, as Retain w
 chart (access limited to the served namespaces) that release cannot complete: the operator's Role is
 deleted with the namespace, so it can no longer patch the resource it is deleting. The resource stays
 Terminating, the namespace waits for it, and the operator logs that once and tries again every few
-minutes. Remove the finalizer yourself (below); the vendors stay in the workspace. A workspace that is
+minutes. Remove the finalizer yourself (below); the vendors stay in the workspace. With rbac.clusterWide=true
+the operator keeps its access when the namespace goes, and the release completes on its own after the
+grace period (the vendors stay in the workspace; it is a wider grant, and a namespace delete remains a
+race, so do not rely on either outcome). A workspace that is
 reachable but refuses a vendor delete is not given up on: the finalizer stays and the delete is retried.
 To release a stuck resource yourself:
   kubectl patch thothtenant <name> -n <namespace> --type=merge -p '{"metadata":{"finalizers":null}}'
