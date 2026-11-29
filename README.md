@@ -132,8 +132,11 @@ release the resource, leaving the vendors in the workspace, as `Retain` would. *
 release cannot complete:** the operator's role is namespaced, so it is deleted with the namespace and the operator
 can no longer patch the resource it is deleting. The resource stays `Terminating`, the namespace waits for it,
 and the operator logs that it cannot release it (once) and tries again every few minutes. Remove the
-finalizer yourself (below); the vendors stay in the workspace. (A cluster-wide role would let the release
-complete; it is a wider grant and has not been tested.) A workspace that is reachable but refuses a vendor
+finalizer yourself (below); the vendors stay in the workspace. (With `rbac.clusterWide=true` the
+operator keeps its access when the namespace goes, and the release completes on its own (tested on one local cluster):
+the resource is released after the grace period and the vendors stay in the workspace. That role is a wider grant.
+Even then, a namespace delete is a race: if the operator sees the deletion before the credential Secret
+disappears, it removes the vendors; if the Secret goes first, they stay. Do not rely on either outcome.) A workspace that is reachable but refuses a vendor
 delete is not given up on: the finalizer stays and the delete is retried. To release a stuck resource:
 
 ```bash
