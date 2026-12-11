@@ -83,7 +83,7 @@ available but still beta: they are lightly exercised and may change.
 - The workspace API client refuses `http://` hosts other than loopback, refuses credentials in the base URL,
   does not follow redirects (so the API key never goes to another host), reads at most 16 MiB of a response,
   and uses TLS 1.2 or later.
-- The image is built with Go 1.26.11, which fixes GO-2026-6859 in `net/http`.
+- The image is built with Go 1.26.12, which fixes GO-2026-6859, GO-2026-7051 and GO-2026-7052 in `net/http`.
 
 ### Known limits
 
