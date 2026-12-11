@@ -1,4 +1,4 @@
-FROM golang:1.26@sha256:6e59e17a20f13c102e49d82dffab66d41cffe6c266b225d82794328aea859ab5 AS builder
+FROM golang:1.26@sha256:5f240956f965ebed294243ca174e775f8357e25d3a7bce8923d69c0909b08f7f AS builder
 WORKDIR /workspace
 COPY go.mod go.sum* ./
 RUN go mod download
