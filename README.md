@@ -5,8 +5,8 @@ Kubernetes operator for managing Aten Security Thoth control-plane configuration
 ## Documentation
 
 - Aten Security docs: https://docs.atensecurity.com/docs/kubernetes-operator/
-- Quickstart: https://docs.atensecurity.com/docs/kubernetes-operator/quickstart
-- CRD reference: https://docs.atensecurity.com/docs/kubernetes-operator/crd-reference
+- Quickstart: https://docs.atensecurity.com/docs/kubernetes-operator/#quickstart
+- CRD reference: https://docs.atensecurity.com/docs/kubernetes-operator/#crd-reference
 
 The operator reconciles a `ThothTenant` custom resource to your Thoth workspace: settings, policy
 bundles and compliance pack assignments, with optional checks and exports. The CRD reference lists
